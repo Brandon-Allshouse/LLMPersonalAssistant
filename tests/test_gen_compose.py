@@ -77,8 +77,8 @@ def test_proxy_rules_scope_domains_to_subnet(manifests) -> None:
     subnets = {"alpha": "10.231.1.0/24", "beta": "10.231.2.0/24"}
     rules = gen_compose.render_proxy_rules(manifests, subnets)
     assert "acl agent_alpha src 10.231.1.0/24" in rules
-    assert "acl egress_alpha dstdomain api.open-meteo.com" in rules
-    assert "http_access allow agent_alpha egress_alpha" in rules
+    assert "acl egress_alpha_443 dstdomain api.open-meteo.com" in rules
+    assert "http_access allow agent_alpha egress_alpha_443 alfred_port_443" in rules
     assert "beta" not in rules.split("#", 2)[-1], "agents without egress get no rules"
 
 
@@ -121,3 +121,12 @@ def test_orchestrator_data_is_a_named_volume(base, manifests) -> None:
     compose = gen_compose.build_compose(base, manifests, gen_compose.allocate_subnets(["alpha", "beta"], {}))
     data = [v for v in compose["services"]["orchestrator"]["volumes"] if v.endswith(":/data")]
     assert data == ["orchestrator_data:/data"] and "orchestrator_data" in compose["volumes"]
+
+
+def test_proxy_rules_pin_ports(make_agent) -> None:
+    m = load_manifest(make_agent("mail", egress=["imap.gmail.com:993", "api.example.com"]))
+    rules = gen_compose.render_proxy_rules([m], {"mail": "10.231.9.0/24"})
+    assert "http_access allow agent_mail egress_mail_993 alfred_port_993" in rules
+    assert "acl egress_mail_993 dstdomain imap.gmail.com" in rules
+    assert "acl egress_mail_443 dstdomain api.example.com" in rules
+    assert gen_compose.split_egress("imap.gmail.com:993") == ("imap.gmail.com", 993)

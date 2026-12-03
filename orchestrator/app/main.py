@@ -38,8 +38,13 @@ from .costs import BudgetExceeded, UsageTracker
 from .db import Database
 from .llm_gateway import (AnthropicBackend, CompletionRequest, GatewayUnavailable, LLMGateway, RateLimited,
                           TierNotAllowed)
+from .actions import Actions
+from .approvals import Approvals
+from .inbox import InboxStore
+from .memory import PreferenceStore
 from .reminders import ReminderStore
 from .router import Alfred
+from .shopping import ShoppingList
 from .scheduler import Scheduler
 
 log = logging.getLogger("alfred")
@@ -123,10 +128,18 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/ask", dependencies=[Depends(require_owner)])
-    async def ask(body: AskBody) -> dict[str, str]:
+    async def ask(body: AskBody) -> dict[str, Any]:
         if alfred is None:
             raise HTTPException(status_code=503, detail="not available")
-        return {"reply": await alfred.handle(body.text, channel=body.channel)}
+        reply = await alfred.respond(body.text, channel=body.channel)
+        return {"reply": reply.text, "cards": [{"kind": c.kind, "ref": c.ref, "text": c.text} for c in reply.cards]}
+
+    @app.get("/api/shopping", dependencies=[Depends(require_owner)])
+    async def shopping_list() -> dict[str, Any]:
+        if alfred is None or alfred.shopping is None:
+            raise HTTPException(status_code=503, detail="not available")
+        return {"text": alfred.shopping.render(),
+                "items": [i.__dict__ for i in alfred.shopping.items()]}
 
     @app.get("/api/cost", dependencies=[Depends(require_owner)])
     async def cost() -> dict[str, Any]:
@@ -230,8 +243,16 @@ async def serve() -> None:
                          rate_limit_per_minute=int(budget.get("rate_limit_per_minute", 10)))
     registry = AgentRegistry(settings.runtime_dir)
     reminders = ReminderStore(db)
+    shopping = ShoppingList(db)
+    prefs = PreferenceStore(db)
+    approvals = Approvals(db, Actions(shopping, reminders, owner.get("timezone", settings.timezone)), audit)
     alfred = Alfred(gateway, registry, db, audit, owner, persona_text, tier=models.get("router_tier", "small"),
-                    reminders=reminders)
+                    reminders=reminders, prefs=prefs, shopping=shopping, approvals=approvals,
+                    inbox=InboxStore(db), notify=notifier)
+
+    def scheduled_jobs() -> list[tuple[str, dict[str, Any]]]:
+        return [(name, entry) for name, info in registry.agents.items() if not info.paused
+                for entry in info.schedule]
 
     servers = [
         uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker, reminders), host="0.0.0.0",
@@ -250,11 +271,14 @@ async def serve() -> None:
             registry.agents[name].paused = paused
             audit.record("agent_paused" if paused else "agent_resumed", "owner", agent=name)
 
-        bot = AlfredBot(settings.owner_discord_id, alfred, registry, tracker, audit, set_paused, reminders)
+        bot = AlfredBot(settings.owner_discord_id, alfred, registry, tracker, audit, set_paused, reminders,
+                        shopping, approvals)
         notifier.sender = bot.notify
         coros.append(bot.start(settings.discord_token))
         # Reminders go out only as Discord text; with no Discord they wait (stay pending).
-        tasks.append(asyncio.create_task(Scheduler(reminders, bot.deliver_reminder, audit).run()))
+        tasks.append(asyncio.create_task(Scheduler(
+            reminders, bot.deliver_reminder, audit, jobs=scheduled_jobs, run_job=alfred.run_scheduled,
+            tz=owner.get("timezone", settings.timezone)).run()))
     else:
         log.warning("Discord not configured (DISCORD_BOT_TOKEN / OWNER_DISCORD_ID): bot disabled")
 

@@ -1,0 +1,28 @@
+# Manifest for the email agent. The ONLY source of truth for its permissions.
+# READ-ONLY by construction: mailbox opened with EXAMINE, bodies fetched with
+# BODY.PEEK (nothing marked read), an allowlist of IMAP commands enforced at
+# runtime, smtplib deleted from the image, and a test that fails if any
+# mail-changing command word appears in the code. Only summaries leave.
+
+name: email
+description: "Checks the owner's inbox (read-only) and sorts new mail into urgent / needs_reply / fyi / ignore, extracting packages (carrier, status, expected date) and bills (payee, amount, due date). Use task 'check' to look for new mail now."
+version: 1
+model_tier: small
+escalation_allowed: false
+task_types: [check]
+tools: [fetch_new_mail]
+egress:
+  - imap.gmail.com:993        # IMAPS only; must match IMAP_HOST
+secrets: [IMAP_HOST, IMAP_USER, IMAP_APP_PASSWORD]
+proposed_actions: []
+schedule:
+  - cron: "*/30 7-22 * * *"   # every 30 min, 7am-10pm owner time; Alfred triggers it
+    task_type: check
+budget_usd_per_day: 0.10
+mem_limit: 192m
+output_schema: schema.json
+# Owner facts Alfred may share with this agent (least privilege).
+owner_context: [timezone]
+payload_schema:
+  type: object
+  properties: {}

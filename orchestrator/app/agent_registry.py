@@ -52,6 +52,7 @@ class AgentInfo:
     schedule: list[dict[str, Any]]
     escalation_allowed: bool = False
     payload_schema: dict[str, Any] | None = None
+    owner_context: list[str] = field(default_factory=lambda: ["address_as", "timezone"])
     healthy: bool | None = None
     last_seen: float | None = None
     last_error: str | None = None
@@ -114,6 +115,7 @@ class AgentRegistry:
                 egress=list(a.get("egress", [])), proposed_actions=list(a.get("proposed_actions", [])),
                 schedule=list(a.get("schedule", [])), escalation_allowed=bool(a.get("escalation_allowed")),
                 payload_schema=a.get("payload_schema"),
+                owner_context=list(a.get("owner_context", ["address_as", "timezone"])),
             )
             if old is not None:
                 info.healthy, info.last_seen, info.last_error, info.paused = (

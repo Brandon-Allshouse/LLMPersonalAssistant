@@ -1,0 +1,32 @@
+# Manifest for the recipes agent. The ONLY source of truth for its permissions.
+# Writes recipes with the small model (no internet in v1). Alfred formats the
+# recipe card and owns the shopping list; this agent only returns data.
+
+name: recipes
+description: "Writes a complete recipe for a dish ('I want to eat chicken parm', 'a recipe for chili for 4'), with every ingredient grouped by store section, or suggests dishes from ingredients on hand ('what can I make with chicken and rice?'). Respects the owner's food preferences."
+version: 1
+model_tier: small
+escalation_allowed: false
+task_types: [recipe, ideas]
+tools: []
+egress: []
+secrets: []
+proposed_actions: []
+schedule: []
+budget_usd_per_day: 0.05
+mem_limit: 128m
+output_schema: schema.json
+# Owner facts Alfred may share with this agent (least privilege).
+owner_context: [food_preferences, default_servings]
+payload_schema:
+  type: object
+  properties:
+    dish:
+      type: string
+      description: "recipe: the dish the owner wants, in their words, e.g. 'chicken parm'."
+    servings:
+      type: integer
+      description: "recipe: number of servings if the owner said; omit to use their default."
+    ingredients:
+      type: string
+      description: "ideas: the ingredients on hand, e.g. 'chicken, rice, broccoli'."

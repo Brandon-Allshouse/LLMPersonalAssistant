@@ -25,8 +25,10 @@ from .agent_registry import AgentRegistry
 from .audit import AuditLog
 from .agent_registry import DispatchError
 from .costs import UsageTracker
+from .approvals import Approvals
 from .reminders import Reminder, ReminderStore, describe
-from .router import Alfred
+from .router import Alfred, Card
+from .shopping import ShoppingList
 
 log = logging.getLogger("alfred.discord")
 
@@ -35,7 +37,6 @@ DISCORD_LIMIT = 2000
 # Commands that arrive with later phases; they answer politely until then.
 COMING_LATER = {
     "brief": ("Your daily briefing", "Phase 6"),
-    "list": ("The shopping list", "Phase 4"),
 }
 
 # Reminder buttons. custom_id = "rem:<id>:<action>"; handled in on_interaction so
@@ -43,12 +44,49 @@ COMING_LATER = {
 SNOOZE_ACTIONS = {"done": "Done", "10m": "10 min", "1h": "1 hour", "tmrw": "Tomorrow"}
 
 
+# Every button's custom_id is "<kind>:<id>:<action>"; only these combinations are accepted.
+BUTTON_ACTIONS = {"rem": set(SNOOZE_ACTIONS), "recipe": {"all", "nostaples"}, "apr": {"yes", "no"}}
+
+
+def parse_button(custom_id: str) -> tuple[str, int, str] | None:
+    """'recipe:4:all' -> ('recipe', 4, 'all'); anything not allowlisted -> None."""
+    parts = custom_id.split(":")
+    if len(parts) != 3 or parts[0] not in BUTTON_ACTIONS or not parts[1].isdigit() \
+            or parts[2] not in BUTTON_ACTIONS[parts[0]]:
+        return None
+    return parts[0], int(parts[1]), parts[2]
+
+
 def parse_reminder_button(custom_id: str) -> tuple[int, str] | None:
     """'rem:12:10m' -> (12, '10m'); anything else -> None."""
-    parts = custom_id.split(":")
-    if len(parts) != 3 or parts[0] != "rem" or not parts[1].isdigit() or parts[2] not in SNOOZE_ACTIONS:
-        return None
-    return int(parts[1]), parts[2]
+    parsed = parse_button(custom_id)
+    return (parsed[1], parsed[2]) if parsed and parsed[0] == "rem" else None
+
+
+def recipe_view(rid: int) -> discord.ui.View:
+    """'Add all' / 'Add, skip staples' buttons under a recipe card."""
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="🛒 Add all", style=discord.ButtonStyle.primary, custom_id=f"recipe:{rid}:all"))
+    view.add_item(discord.ui.Button(label="🛒 Add, skip staples", style=discord.ButtonStyle.secondary,
+                                    custom_id=f"recipe:{rid}:nostaples"))
+    return view
+
+
+def approval_view(aid: int) -> discord.ui.View:
+    """✅ / ❌ buttons under an approval request."""
+    view = discord.ui.View(timeout=None)
+    view.add_item(discord.ui.Button(label="✅ Approve", style=discord.ButtonStyle.success, custom_id=f"apr:{aid}:yes"))
+    view.add_item(discord.ui.Button(label="❌ Decline", style=discord.ButtonStyle.danger, custom_id=f"apr:{aid}:no"))
+    return view
+
+
+def card_view(card: Card) -> discord.ui.View | None:
+    """Buttons for a card, if it has any."""
+    if card.kind == "recipe":
+        return recipe_view(card.ref)
+    if card.kind == "approval":
+        return approval_view(card.ref)
+    return None
 
 
 def reminder_view(rid: int) -> discord.ui.View:
@@ -121,9 +159,10 @@ def format_agents(registry: AgentRegistry) -> str:
 HELP_TEXT = (
     "Talk to me in plain words here in DMs. Commands:\n"
     "`/status` health and spending · `/cost` usage per agent · `/agents` installed agents\n"
-    "`/weather` now and today · `/reminders` upcoming reminders\n"
+    "`/weather` now and today · `/reminders` upcoming reminders · `/list` shopping list\n"
     "`/pause <agent>` · `/resume <agent>` · `/help`\n"
-    "Coming with later phases: `/list`, `/brief`."
+    "Ask for a recipe (\"I want to eat chicken parm\") and use its buttons to fill the list.\n"
+    "Coming with later phases: `/brief`."
 )
 
 
@@ -138,10 +177,13 @@ class AlfredBot(discord.Client):
         audit: Audit log.
         set_paused: Callback persisting an agent's paused state.
         reminders: Reminder store (delivery buttons, /reminders).
+        shopping: Shopping list (/list, recipe buttons).
+        approvals: Pending approvals (✅/❌ buttons).
     """
 
     def __init__(self, owner_id: int, alfred: Alfred, registry: AgentRegistry, tracker: UsageTracker,
-                 audit: AuditLog, set_paused: Callable[[str, bool], None], reminders: ReminderStore) -> None:
+                 audit: AuditLog, set_paused: Callable[[str, bool], None], reminders: ReminderStore,
+                 shopping: ShoppingList, approvals: Approvals) -> None:
         intents = discord.Intents.none()
         intents.guilds = True       # not privileged; discord.py needs it for consistent state
         intents.dm_messages = True
@@ -154,6 +196,8 @@ class AlfredBot(discord.Client):
         self.audit = audit
         self._set_paused = set_paused
         self.reminders = reminders
+        self.shopping = shopping
+        self.approvals = approvals
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
 
@@ -178,9 +222,15 @@ class AlfredBot(discord.Client):
             return
         self.audit.record("owner_message", "owner", chars=len(message.content))
         async with message.channel.typing():
-            reply = await self.alfred.handle(message.content)
-        for chunk in split_message(reply):
+            reply = await self.alfred.respond(message.content)
+        for chunk in split_message(reply.text):
             await message.channel.send(chunk)
+        for card in reply.cards:
+            chunks = split_message(card.text)
+            for chunk in chunks[:-1]:
+                await message.channel.send(chunk)
+            view = card_view(card)
+            await message.channel.send(chunks[-1], view=view) if view else await message.channel.send(chunks[-1])
 
     async def notify(self, text: str) -> None:
         """Send a text alert to the owner's DMs (never audio)."""
@@ -205,16 +255,34 @@ class AlfredBot(discord.Client):
             return False
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
-        """Handle reminder buttons (slash commands are handled by the command tree)."""
+        """Handle card buttons (slash commands are handled by the command tree)."""
         if interaction.type != discord.InteractionType.component:
             return
-        parsed = parse_reminder_button(str((interaction.data or {}).get("custom_id", "")))
+        parsed = parse_button(str((interaction.data or {}).get("custom_id", "")))
         if parsed is None:
             return
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message("This butler is in private service.", ephemeral=True)
             return
-        rid, action = parsed
+        kind, ref, action = parsed
+        if kind == "rem":
+            await self._reminder_button(interaction, ref, action)
+        elif kind == "recipe":
+            added = self.shopping.add_recipe(ref, skip_staples=(action == "nostaples"))
+            self.audit.record("recipe_to_list", "owner", recipe=ref, count=len(added or []), action=action)
+            text = ("That recipe is no longer on file." if added is None else
+                    f"🛒 Added {len(added)} item(s) to the shopping list" +
+                    (" (staples skipped)." if action == "nostaples" else ".") + " `/list` to see it.")
+            # Keep the recipe visible; just remove the buttons and confirm.
+            await interaction.response.edit_message(view=None)
+            await interaction.followup.send(text)
+        elif kind == "apr":
+            result = await self.approvals.decide(ref, approve=(action == "yes"))
+            await interaction.response.edit_message(view=None)
+            await interaction.followup.send(result)
+
+    async def _reminder_button(self, interaction: discord.Interaction, rid: int, action: str) -> None:
+        """Done / snooze for a delivered reminder."""
         rem = self.reminders.get(rid)
         if rem is None:
             await interaction.response.edit_message(content="That reminder no longer exists.", view=None)
@@ -304,7 +372,7 @@ class AlfredBot(discord.Client):
             if not await guard(interaction, "weather"):
                 return
             await interaction.response.defer(thinking=True)
-            ctx = self.alfred.task_context()
+            ctx = self.alfred.task_context("weather")
             try:
                 now = await self.registry.dispatch("weather", "current", {}, ctx)
                 today = await self.registry.dispatch("weather", "forecast", {"day": "today"}, ctx)
@@ -313,6 +381,14 @@ class AlfredBot(discord.Client):
                 log.exception("weather command failed")
                 text = f"The weather service isn't answering just now, {self.alfred.address}."
             await interaction.followup.send(text)
+
+        @command("list", "The shopping list, by store section")
+        async def list_cmd(interaction: discord.Interaction) -> None:
+            if await guard(interaction, "list"):
+                chunks = split_message(f"**Shopping list**\n{self.shopping.render()}")
+                await interaction.response.send_message(chunks[0])
+                for chunk in chunks[1:]:
+                    await interaction.followup.send(chunk)
 
         def later(name: str, what: str, phase: str) -> None:
             @command(name, f"{what} (coming in {phase})")

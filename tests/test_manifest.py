@@ -28,7 +28,8 @@ def test_unknown_field_rejected(make_agent) -> None:
 @pytest.mark.parametrize("domain", [
     "1.2.3.4",                        # raw IP
     "*.example.com",                  # wildcard
-    "example.com:8080",               # port
+    "example.com:8080",               # only 443/993 allowed
+    "example.com:25",                 # no SMTP, ever
     "localhost",                      # no dot
     "example.com\nhttp_access allow all",  # squid directive injection
     "Example.COM",                    # must be lowercase
@@ -40,8 +41,8 @@ def test_bad_egress_rejected(make_agent, domain: str) -> None:
 
 
 def test_good_egress_accepted(make_agent) -> None:
-    m = load_manifest(make_agent(egress=["api.open-meteo.com", "feeds.npr.org"]))
-    assert m.egress == ("api.open-meteo.com", "feeds.npr.org")
+    m = load_manifest(make_agent(egress=["api.open-meteo.com", "feeds.npr.org", "imap.gmail.com:993"]))
+    assert m.egress == ("api.open-meteo.com", "feeds.npr.org", "imap.gmail.com:993")
 
 
 def test_schedule_must_use_declared_task_type(make_agent) -> None:

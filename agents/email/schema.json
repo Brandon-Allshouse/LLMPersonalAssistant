@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "email result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "account", "checked", "ignored", "state", "emails"],
+  "properties": {
+    "kind": {"const": "check"},
+    "account": {"type": "string", "maxLength": 254},
+    "checked": {"type": "integer", "minimum": 0},
+    "ignored": {"type": "integer", "minimum": 0},
+    "state": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uidvalidity", "last_uid"],
+      "properties": {
+        "uidvalidity": {"type": "integer", "minimum": 0},
+        "last_uid": {"type": "integer", "minimum": 0}
+      }
+    },
+    "emails": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["uid", "from", "subject", "date", "category", "summary", "package", "bill"],
+        "properties": {
+          "uid": {"type": "integer"},
+          "from": {"type": "string", "maxLength": 200},
+          "subject": {"type": "string", "maxLength": 300},
+          "date": {"type": "string", "maxLength": 40},
+          "category": {"enum": ["urgent", "needs_reply", "fyi", "ignore"]},
+          "summary": {"type": "string", "maxLength": 400},
+          "package": {
+            "anyOf": [{"type": "null"}, {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["carrier", "item", "status", "expected_date"],
+              "properties": {
+                "carrier": {"type": "string", "maxLength": 60},
+                "item": {"type": "string", "maxLength": 150},
+                "status": {"enum": ["ordered", "shipped", "out_for_delivery", "delivered", "delayed", "unknown"]},
+                "expected_date": {"type": "string", "maxLength": 40}
+              }
+            }]
+          },
+          "bill": {
+            "anyOf": [{"type": "null"}, {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["payee", "amount", "currency", "due_date"],
+              "properties": {
+                "payee": {"type": "string", "maxLength": 100},
+                "amount": {"type": ["number", "null"]},
+                "currency": {"type": "string", "maxLength": 8},
+                "due_date": {"type": "string", "maxLength": 40}
+              }
+            }]
+          }
+        }
+      }
+    }
+  }
+}

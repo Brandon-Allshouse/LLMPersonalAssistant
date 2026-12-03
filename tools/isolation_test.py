@@ -73,7 +73,7 @@ out = {
     "peers": {p: tcp("agent-" + p, 8000) for p in spec["peers"]},
     "direct": {h: tcp(h, 443) for h in ["1.1.1.1", "example.com"]},
     "proxy_reachable": tcp("egress-proxy", 3128),
-    "allowed": {d: via_proxy(d + ":443") for d in spec["egress"]},
+    "allowed": {d: via_proxy(d if ":" in d else d + ":443") for d in spec["egress"]},
     "denied": {d: via_proxy(d) for d in spec["deny"]},
 }
 print(json.dumps(out))
@@ -88,8 +88,10 @@ UNLISTED_DOMAIN = "www.wikipedia.org"
 
 def probe(agent: str, peers: list[str], egress: list[str]) -> dict:
     """Run the probe inside ``agent-<agent>`` and return its JSON result."""
+    # An allowed domain on a port it wasn't granted must be refused too.
+    wrong_port = [f"{e.split(':')[0]}:{'993' if e.endswith(':443') or ':' not in e else '443'}" for e in egress[:1]]
     spec = {"peers": peers, "egress": egress,
-            "deny": ([] if not egress else [f"{UNLISTED_DOMAIN}:443", *LAN_TARGETS])}
+            "deny": ([] if not egress else [f"{UNLISTED_DOMAIN}:443", *wrong_port, *LAN_TARGETS])}
     cmd = ["docker", "compose", "exec", "-T", f"agent-{agent}", "python", "-c", PROBE, json.dumps(spec)]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:

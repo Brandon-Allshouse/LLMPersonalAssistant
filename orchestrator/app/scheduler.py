@@ -1,4 +1,4 @@
-"""Alfred's scheduler: delivers due reminders (later: email checks, caretaker checks).
+"""Alfred's scheduler: delivers due reminders and runs agents' manifest ``schedule`` entries.
 
 **Never produces audio** (spec section 3). It only sends Discord text through
 the ``deliver`` callback; there is deliberately no voice/TTS import here, and a
@@ -11,10 +11,13 @@ Alfred was stopped is delivered (late) after a restart.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import logging
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from .audit import AuditLog
+from .cron import CronError, matches
 from .reminders import Reminder, ReminderStore
 
 log = logging.getLogger("alfred.scheduler")
@@ -22,6 +25,9 @@ log = logging.getLogger("alfred.scheduler")
 TICK_S = 15
 
 Deliver = Callable[[Reminder], Awaitable[bool]]
+# Returns [(agent, schedule_entry), ...] for unpaused agents.
+JobSource = Callable[[], list[tuple[str, dict[str, Any]]]]
+RunJob = Callable[[str, str, dict[str, Any]], Awaitable[None]]
 
 
 class Scheduler:
@@ -31,12 +37,55 @@ class Scheduler:
         reminders: Reminder store.
         deliver: Sends one reminder to the owner as text; returns True on success.
         audit: Audit log.
+        jobs: Source of agents' cron schedule entries (optional).
+        run_job: Runs one scheduled agent task (optional).
+        tz: Owner's timezone; cron times are local.
+        clock: Injectable "now" (tests).
     """
 
-    def __init__(self, reminders: ReminderStore, deliver: Deliver, audit: AuditLog) -> None:
+    def __init__(self, reminders: ReminderStore, deliver: Deliver, audit: AuditLog,
+                 jobs: JobSource | None = None, run_job: RunJob | None = None, tz: str = "UTC",
+                 clock: Callable[[], dt.datetime] | None = None) -> None:
         self._reminders = reminders
         self._deliver = deliver
         self._audit = audit
+        self._jobs = jobs
+        self._run_job = run_job
+        self._tz = ZoneInfo(tz)
+        self._clock = clock or (lambda: dt.datetime.now(self._tz))
+        self._ran: set[str] = set()
+        self._running: set[asyncio.Task] = set()
+
+    def due_jobs(self) -> list[tuple[str, str, dict[str, Any]]]:
+        """Schedule entries matching the current local minute that haven't run this minute."""
+        if self._jobs is None:
+            return []
+        now = self._clock().astimezone(self._tz)
+        minute = now.strftime("%Y%m%d%H%M")
+        self._ran = {k for k in self._ran if k.endswith(minute)}  # forget earlier minutes
+        out = []
+        for agent, entry in self._jobs():
+            try:
+                hit = matches(entry["cron"], now)
+            except (CronError, KeyError):
+                log.error("bad cron entry", extra={"agent": agent})
+                continue
+            key = f"{agent}:{entry.get('task_type')}:{entry['cron']}:{minute}"
+            if hit and key not in self._ran:
+                self._ran.add(key)
+                out.append((agent, entry["task_type"], dict(entry.get("payload") or {})))
+        return out
+
+    def start_jobs(self) -> int:
+        """Launch due jobs in the background (a slow IMAP check must not delay reminders)."""
+        if self._run_job is None:
+            return 0
+        jobs = self.due_jobs()
+        for agent, task_type, payload in jobs:
+            t = asyncio.create_task(self._run_job(agent, task_type, payload))
+            self._running.add(t)
+            t.add_done_callback(self._running.discard)
+        return len(jobs)
 
     async def tick(self) -> int:
         """Deliver every due reminder once. Returns how many were delivered."""
@@ -59,6 +108,7 @@ class Scheduler:
         while True:
             try:
                 await self.tick()
+                self.start_jobs()
             except Exception:  # noqa: BLE001
                 log.exception("scheduler tick failed")
             await asyncio.sleep(TICK_S)

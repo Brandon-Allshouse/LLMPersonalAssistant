@@ -6,7 +6,7 @@
 tiers:
   small:
     model: claude-haiku-5-5
-    max_tokens: 1024
+    max_tokens: 2048             # a cap, not a cost: only tokens actually generated are billed
     effort: low                  # low | medium | high
     thinking: disabled           # Haiku 5.5 accepts "disabled" at effort high or below
   strong:

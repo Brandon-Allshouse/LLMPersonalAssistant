@@ -16,6 +16,8 @@ schedule: []
 budget_usd_per_day: 0.02
 mem_limit: 128m
 output_schema: schema.json
+# Owner facts Alfred may share with this agent (least privilege).
+owner_context: [timezone]
 # What Alfred's router must send. Shown to the model as the tool's payload shape.
 payload_schema:
   type: object

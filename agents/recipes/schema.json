@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "recipes result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind"],
+  "properties": {
+    "kind": {"enum": ["recipe", "ideas"]},
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["title", "servings", "prep_min", "cook_min", "ingredients", "steps"],
+      "properties": {
+        "title": {"type": "string", "minLength": 1, "maxLength": 120},
+        "servings": {"type": "integer", "minimum": 1, "maximum": 50},
+        "prep_min": {"type": "integer", "minimum": 0, "maximum": 1440},
+        "cook_min": {"type": "integer", "minimum": 0, "maximum": 2880},
+        "ingredients": {
+          "type": "array", "minItems": 1, "maxItems": 60,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "quantity", "unit", "section", "pantry_staple"],
+            "properties": {
+              "name": {"type": "string", "minLength": 1, "maxLength": 80},
+              "quantity": {"type": ["number", "null"], "minimum": 0},
+              "unit": {"type": "string", "maxLength": 20},
+              "section": {"enum": ["produce", "meat_seafood", "dairy_eggs", "bakery", "pantry", "spices", "frozen", "other"]},
+              "pantry_staple": {"type": "boolean"},
+              "note": {"type": "string", "maxLength": 80}
+            }
+          }
+        },
+        "steps": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "string", "maxLength": 500}},
+        "substitutions": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 200}},
+        "preference_conflicts": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 80}}
+      }
+    },
+    "ideas": {
+      "type": "array", "maxItems": 5,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "why"],
+        "properties": {
+          "title": {"type": "string", "maxLength": 120},
+          "why": {"type": "string", "maxLength": 300},
+          "missing": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 80}}
+        }
+      }
+    }
+  }
+}

@@ -16,8 +16,10 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 1 | SDK, manifests, `new_agent.py`, `gen_compose.py`, registry, egress proxy, `echo` agent | ✅ done |
 | 2 | Discord bot, persona, LLM gateway (Anthropic API key), usage caps, audit log | ✅ done |
 | 3 | Reminders (snooze buttons, recurring) + weather (Open-Meteo, no model) | ✅ done |
-| 4 | Recipes + shopping list, approval buttons | next |
-| 5–11 | Email, briefing, voice, status page, caretaker, hardening, Pi | planned |
+| 4 | Recipes + shopping list, food preferences, approval buttons | ✅ done |
+| 5 | Email (read-only): triage, packages, bills, urgent alerts | ✅ done |
+| 6 | Briefing | next |
+| 7–11 | Voice, status page, caretaker, hardening, Pi | planned |
 
 ## Architecture
 
@@ -76,7 +78,7 @@ curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/ag
 - [ ] **Discord.** In the Developer Portal, create an application and bot and copy the bot token into `DISCORD_BOT_TOKEN`.
       Enable the **Message Content intent** if needed. Invite the bot to a private server so DMs work. Copy **your**
       user ID (Developer Mode → right-click yourself → Copy User ID) into `OWNER_DISCORD_ID`.
-- [ ] Email: the IMAP host and an **app password**, not your main password (Phase 5).
+- [ ] Email: a Gmail address + **app password** (Google Account → Security → App passwords) in `agents/email/.env`.
 - [ ] Optional: a secret calendar ICS URL (Phase 6).
 - [ ] `config/owner.yaml`: name, `address_as: "Master Brandon"`, timezone, **location**, RSS feeds, default servings, food preferences.
 - [ ] USB microphone (and laptop speakers for `dev`).
@@ -90,13 +92,34 @@ your `.env` files in a password manager. Only `.env.example` files, which hold p
 ## Talking to Alfred
 
 DM the bot on Discord. Only `OWNER_DISCORD_ID` gets answers; everyone else, and every server channel, is ignored.
-Slash commands (in the DM): `/status`, `/cost`, `/agents`, `/weather`, `/reminders`, `/pause <agent>`,
-`/resume <agent>`, `/help`. `/list` and `/brief` reply "coming soon" until their phases land.
+Slash commands (in the DM): `/status`, `/cost`, `/agents`, `/weather`, `/reminders`, `/list`, `/pause <agent>`,
+`/resume <agent>`, `/help`. `/brief` replies "coming soon" until Phase 6.
 
 * **Reminders:** "remind me to stretch in 2 minutes", "remind me to call Mom every Sunday at 5pm",
   "what reminders do I have?", "cancel the rent reminder". Due reminders arrive as a Discord text with
   **Done / 10 min / 1 hour / Tomorrow** buttons. They're stored in SQLite, so they survive restarts, and anything
   that came due while Alfred was off is delivered when he's back. Reminders never produce audio.
+* **Recipes:** "I want to eat chicken parm", "a recipe for chili for 4", "what can I make with chicken and rice?".
+  The recipe card (ingredients grouped by store section, staples marked) comes with **🛒 Add all** and
+  **🛒 Add, skip staples** buttons.
+* **Food preferences:** "I don't eat mushrooms" is remembered, and only the recipes agent sees it. Recipes are
+  checked in code, and a slip is retried once. Permanent ones can also go in `food_preferences` in `owner.yaml`.
+* **Shopping list:** "add eggs", "what's on the list?", "remove milk", "clear the list", or `/list`. Same item +
+  unit merges (2 eggs + 3 eggs = 5 eggs).
+* **Approvals:** when an agent proposes an action, it waits for your ✅/❌ for 24 hours. Only actions on a fixed
+  allowlist (`orchestrator/app/actions.py`) can ever run.
+* **Email (read-only):** checked every 30 minutes, 7am–10pm, or on request ("check my email", "anything important
+  in my inbox?"). Urgent mail and packages that are out for delivery get an instant Discord text; the rest waits for
+  you to ask, or for the briefing. Setup: copy `agents/email/.env.example` to `agents/email/.env`, fill in
+  `IMAP_USER` and a Gmail **app password**, then `docker compose up -d --force-recreate agent-email`.
+  Read-only is enforced, not promised:
+  * an allowlist of IMAP commands is enforced at runtime, so mail-changing commands are refused before anything is sent;
+  * folders are opened with EXAMINE and messages fetched with BODY.PEEK, so nothing is marked read;
+  * `smtplib` is deleted from the image;
+  * a test fails if a mail-changing command appears anywhere in the code;
+  * the proxy allows only `imap.gmail.com` on port 993.
+
+  Only one-line summaries leave the container, never message bodies.
 * **Weather:** "will it rain today?", "what should I wear?", "forecast for the week". Uses the location in
   `config/owner.yaml`.
 
@@ -117,6 +140,10 @@ Model calls go through Alfred's LLM gateway, which is tuned to be cheap:
 * **Hard caps** in `config/budget.yaml`: $0.50/day and $5/month overall, plus per-agent daily call and token caps.
   You get a Discord alert at 80% of any cap, and calls are refused at 100%.
 * Agents with a `cache_key` get repeated answers from a 15-minute gateway cache instead of a new model call.
+* **Cards instead of retyping:** a recipe is formatted by code; the model gets a summary and writes one or two
+  sentences, which keeps output tokens low.
+* **Email triage is batched:** no new mail means no model call. Bulk mail with no shipping/billing words is ignored
+  in code, and everything else goes in **one** Haiku call per check.
 * **Plain code before models:** the weather agent never calls a model, and "in N minutes/hours" reminders are
   parsed by rules. Only harder phrasings ("every Sunday at 5") use one small structured-output call.
 
@@ -132,7 +159,8 @@ docker compose up -d --build                     # 4. Alfred discovers it automa
 .venv\Scripts\python tools\isolation_test.py     # 5. must pass before the agent is enabled
 ```
 
-Give the manifest a `payload_schema` describing the fields the agent reads: Alfred's router shows it to the model
+List in `owner_context` the owner facts the agent may see (least privilege: the weather agent gets your
+location, the recipes agent your food preferences, neither gets the other). Give the manifest a `payload_schema` describing the fields the agent reads: Alfred's router shows it to the model
 so the right fields are sent.
 
 `agent.yaml` is the **only** source of truth for an agent's permissions: task types, tools, egress domains, secrets,

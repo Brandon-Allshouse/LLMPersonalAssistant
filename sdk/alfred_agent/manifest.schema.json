@@ -62,11 +62,11 @@
     "egress": {
       "type": "array",
       "uniqueItems": true,
-      "description": "Exact hostnames reachable through the egress proxy. No IPs, no wildcards, no ports.",
+      "description": "Exact hostnames reachable through the egress proxy, optionally with :993 (IMAPS). Default port 443. No IPs, no wildcards.",
       "items": {
         "type": "string",
-        "maxLength": 253,
-        "pattern": "^(?=.*[a-z])(?!-)[a-z0-9-]{1,63}(?<!-)(\\.(?!-)[a-z0-9-]{1,63}(?<!-))+$"
+        "maxLength": 257,
+        "pattern": "^(?=.*[a-z])(?!-)[a-z0-9-]{1,63}(?<!-)(\\.(?!-)[a-z0-9-]{1,63}(?<!-))+(:(443|993))?$"
       }
     },
     "secrets": {
@@ -133,6 +133,21 @@
     "payload_schema": {
       "type": "object",
       "description": "Optional JSON Schema for the task payload. Alfred's router shows it to the model so it sends exactly these fields."
+    },
+    "owner_context": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "address_as",
+          "timezone",
+          "location",
+          "units",
+          "food_preferences",
+          "default_servings"
+        ]
+      },
+      "description": "Owner facts Alfred may share with this agent (least privilege). Default: address_as, timezone."
     }
   }
 }

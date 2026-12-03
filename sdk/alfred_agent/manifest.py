@@ -52,6 +52,7 @@ class Manifest:
     mem_limit: str = "256m"
     pids_limit: int = 64
     payload_schema: dict[str, Any] | None = None
+    owner_context: tuple[str, ...] = ("address_as", "timezone")
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
@@ -128,5 +129,6 @@ def load_manifest(agent_dir: str | Path, *, expected_name: str | None = None) ->
         mem_limit=data.get("mem_limit", "256m"),
         pids_limit=data.get("pids_limit", 64),
         payload_schema=data.get("payload_schema"),
+        owner_context=tuple(data.get("owner_context", ("address_as", "timezone"))),
         raw=data,
     )

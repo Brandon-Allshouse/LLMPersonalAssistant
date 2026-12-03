@@ -38,6 +38,12 @@ services:
       net_echo:
         aliases:
         - alfred
+      net_email:
+        aliases:
+        - alfred
+      net_recipes:
+        aliases:
+        - alfred
       net_reminders:
         aliases:
         - alfred
@@ -71,6 +77,7 @@ services:
     networks:
       net_egress: {}
       net_echo: {}
+      net_email: {}
       net_weather: {}
   agent-echo:
     build:
@@ -110,6 +117,70 @@ services:
       options:
         max-size: 10m
         max-file: '3'
+    restart: unless-stopped
+  agent-email:
+    build:
+      context: .
+      dockerfile: agents/email/Dockerfile
+      args:
+        AGENT: email
+    image: alfred/agent-email:latest
+    user: 10001:10001
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    mem_limit: 192m
+    pids_limit: 64
+    env_file:
+    - path: agents/email/.env
+      required: false
+    - path: data/runtime/agents/email.env
+      required: true
+    environment:
+      AGENT_NAME: email
+      ALFRED_GATEWAY_URL: http://alfred:8200
+      HTTPS_PROXY: http://egress-proxy:3128
+      HTTP_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      NO_PROXY: alfred,localhost,127.0.0.1
+      no_proxy: alfred,localhost,127.0.0.1
+    networks:
+      net_email: {}
+    logging: *id001
+    restart: unless-stopped
+  agent-recipes:
+    build:
+      context: .
+      dockerfile: agents/recipes/Dockerfile
+      args:
+        AGENT: recipes
+    image: alfred/agent-recipes:latest
+    user: 10001:10001
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    mem_limit: 128m
+    pids_limit: 64
+    env_file:
+    - path: agents/recipes/.env
+      required: false
+    - path: data/runtime/agents/recipes.env
+      required: true
+    environment:
+      AGENT_NAME: recipes
+      ALFRED_GATEWAY_URL: http://alfred:8200
+    networks:
+      net_recipes: {}
+    logging: *id001
     restart: unless-stopped
   agent-reminders:
     build:
@@ -187,6 +258,20 @@ networks:
       - subnet: 10.231.1.0/24
     labels:
       alfred.agent: echo
+  net_email:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.231.5.0/24
+    labels:
+      alfred.agent: email
+  net_recipes:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.231.4.0/24
+    labels:
+      alfred.agent: recipes
   net_reminders:
     internal: true
     ipam:

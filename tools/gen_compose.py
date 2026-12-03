@@ -168,21 +168,38 @@ def build_compose(base: dict[str, Any], manifests: list[Manifest], subnets: dict
     return compose
 
 
+def split_egress(entry: str) -> tuple[str, int]:
+    """'imap.gmail.com:993' -> ('imap.gmail.com', 993); bare hosts mean port 443."""
+    host, _, port = entry.partition(":")
+    return host, int(port or 443)
+
+
 def render_proxy_rules(manifests: list[Manifest], subnets: dict[str, str]) -> str:
-    """Squid ACLs: each agent subnet may reach only its manifest's domains.
+    """Squid ACLs: each agent subnet may reach only its manifest's (domain, port) pairs.
 
     Domains were validated as plain hostnames by the manifest schema, so they
     cannot inject Squid directives.
     """
     lines = [HEADER.replace("docker-compose.yml", "proxy rules"),
              "# One block per agent with egress. Base deny rules in squid.conf run first.\n"]
+    ports = sorted({split_egress(e)[1] for m in manifests for e in m.egress})
+    for port in ports:
+        lines.append(f"acl alfred_port_{port} port {port}")
+    if ports:
+        lines.append("")
     for m in manifests:
         if not m.egress:
             continue
         lines.append(f"# {m.name}")
         lines.append(f"acl agent_{m.name} src {subnets[m.name]}")
-        lines.append(f"acl egress_{m.name} dstdomain {' '.join(m.egress)}")
-        lines.append(f"http_access allow agent_{m.name} egress_{m.name}\n")
+        by_port: dict[int, list[str]] = {}
+        for e in m.egress:
+            host, port = split_egress(e)
+            by_port.setdefault(port, []).append(host)
+        for port, hosts in sorted(by_port.items()):
+            lines.append(f"acl egress_{m.name}_{port} dstdomain {' '.join(hosts)}")
+            lines.append(f"http_access allow agent_{m.name} egress_{m.name}_{port} alfred_port_{port}")
+        lines.append("")
     return "\n".join(lines) + "\n"
 
 
@@ -198,6 +215,7 @@ def build_registry(manifests: list[Manifest]) -> dict[str, Any]:
             "schedule": list(m.schedule), "budget_usd_per_day": m.budget_usd_per_day,
             "url": f"http://agent-{m.name}:{AGENT_PORT}", "output_schema": m.output_schema,
             "payload_schema": m.payload_schema,
+            "owner_context": list(m.owner_context),
         } for m in manifests],
     }
 

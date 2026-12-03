@@ -19,6 +19,9 @@ agents:
   alfred:
     daily_calls: 200
     daily_tokens: 400000
+  email:                  # up to 32 scheduled checks a day (only checks with new mail call the model)
+    daily_calls: 45
+    daily_tokens: 400000  # ~ $0.04/day worst case on Haiku
 
 # Per-minute rate limit for each agent's gateway calls.
 rate_limit_per_minute: 10
