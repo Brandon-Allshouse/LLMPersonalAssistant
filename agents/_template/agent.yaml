@@ -1,0 +1,28 @@
+# Manifest for the __AGENT_NAME__ agent. The ONLY source of truth for its permissions.
+# Validated against sdk/alfred_agent/manifest.schema.json. After editing, run:
+#   python tools/gen_compose.py
+
+name: __AGENT_NAME__
+# Alfred's router reads this to decide when to use the agent. Be specific.
+description: "TODO: one sentence on what this agent does and when Alfred should use it."
+version: 1
+# none | small | strong. Prefer small; strong only if justified. none = no model calls.
+model_tier: small
+# Rerun once on the strong model when confidence < 0.6.
+escalation_allowed: false
+# Task types Alfred may send. Anything else gets status: out_of_scope.
+task_types: [example]
+# Tools the SDK will register. Registering anything else fails at startup.
+tools: []
+# Exact hostnames reachable through the egress proxy. [] = no internet at all.
+egress: []
+# Names of env vars in agents/__AGENT_NAME__/.env this agent needs.
+secrets: []
+# Actions it may PROPOSE; Alfred runs them only after the owner approves.
+proposed_actions: []
+# Cron entries Alfred triggers (agents never self-schedule).
+schedule: []
+budget_usd_per_day: 0.05
+mem_limit: 128m
+# JSON Schema the `result` of every ok response must satisfy.
+output_schema: schema.json

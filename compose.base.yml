@@ -1,0 +1,56 @@
+# Hand-written core services: orchestrator and egress proxy (voice + status
+# page join in later phases). tools/gen_compose.py merges this file with every
+# agent manifest and writes docker-compose.yml. Edit THIS file, never that one.
+
+name: alfred
+
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs: ["/tmp:size=16m"]
+  logging: *logging
+  restart: unless-stopped
+
+services:
+  orchestrator:
+    <<: *hardening
+    build: { context: ., dockerfile: orchestrator/Dockerfile }
+    image: alfred/orchestrator:latest
+    env_file: [.env]          # the ONLY container that gets the root .env
+    environment:
+      ALFRED_CONFIG_DIR: /config
+      ALFRED_RUNTIME_DIR: /run/alfred
+    ports:
+      # Localhost only. Never publish to 0.0.0.0 or port-forward this.
+      - "127.0.0.1:${ORCHESTRATOR_PORT:-8100}:8100"
+    volumes:
+      - ./config:/config:ro
+      - ./data/runtime/orchestrator:/run/alfred:ro
+      - ./data/orchestrator:/data
+    mem_limit: 512m
+    pids_limit: 128
+    networks:
+      net_alfred: {}
+
+  egress-proxy:
+    <<: *hardening
+    build: { context: ./egress-proxy }
+    image: alfred/egress-proxy:latest
+    tmpfs: ["/tmp:size=16m", "/var/cache/squid:size=16m", "/var/log/squid:size=8m", "/run:size=1m"]
+    volumes:
+      - ./egress-proxy/generated:/etc/squid/alfred:ro
+    mem_limit: 128m
+    pids_limit: 64
+    networks:
+      net_egress: {}
+
+networks:
+  # Orchestrator's own network: internet access for Discord and Claude.
+  net_alfred: {}
+  # Proxy's upstream network: the proxy is the only agent-facing thing with internet.
+  net_egress: {}

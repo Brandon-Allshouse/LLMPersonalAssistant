@@ -1,0 +1,19 @@
+# Usage caps enforced by the LLM gateway (Phase 2).
+# The subscription backend shares limits with the owner's interactive Claude
+# use, so caps are expressed in calls and tokens; USD applies to the api backend.
+
+alert_at_fraction: 0.8      # Discord text alert at 80% of any cap
+refuse_at_fraction: 1.0     # calls refused at 100%
+
+global:
+  daily_calls: 200
+  daily_tokens: 400000
+  daily_usd: 1.00
+  monthly_usd: 15.00
+
+# Per-agent overrides. Agents not listed use `default_agent`.
+default_agent:
+  daily_calls: 30
+  daily_tokens: 60000
+
+agents: {}

@@ -1,0 +1,19 @@
+# Manifest for the echo agent: a Phase 1 sample that proves the framework.
+# It calls no model. Its single egress domain exists so the isolation test can
+# prove the proxy allows listed domains and refuses everything else.
+
+name: echo
+description: "Diagnostic agent that echoes text back. Use only when the owner asks to test the agent framework."
+version: 1
+model_tier: none
+escalation_allowed: false
+task_types: [echo]
+tools: [echo_text]
+egress:
+  - example.com
+secrets: []
+proposed_actions: []
+schedule: []
+budget_usd_per_day: 0
+mem_limit: 128m
+output_schema: schema.json

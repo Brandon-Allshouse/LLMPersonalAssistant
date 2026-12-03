@@ -1,0 +1,14 @@
+# Keep secrets, runtime data and local tooling out of every build context.
+**/.env
+**/.env.*
+!**/.env.example
+data/
+.venv/
+.git/
+**/__pycache__/
+**/.pytest_cache/
+**/tests/
+tests/
+*.md
+!agents/*/skill.md
+!orchestrator/skill.md

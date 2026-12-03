@@ -1,0 +1,7 @@
+# Runtime dependencies of the alfred_agent SDK. Pinned (spec section 15).
+fastapi==0.165.1
+uvicorn==0.55.0
+pydantic==2.14.4
+httpx==0.29.0
+PyYAML==6.0.3
+jsonschema==4.23.0

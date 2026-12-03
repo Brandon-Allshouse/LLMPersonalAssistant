@@ -1,0 +1,21 @@
+# Model tiers used by the LLM gateway. Agents ask for a tier, never a model ID.
+# Verify these IDs against the backend in use before Phase 2 sign-off.
+
+tiers:
+  small:
+    model: claude-haiku-5-5
+    max_tokens: 1024
+  strong:
+    model: claude-sonnet-5-5
+    max_tokens: 2048
+
+# Only used with LLM_BACKEND=api (USD per million tokens). Fill in from the
+# current pricing page; the subscription backend tracks calls/tokens only.
+prices_usd_per_mtok:
+  claude-haiku-5-5:  { input: 0.0, output: 0.0 }
+  claude-sonnet-5-5: { input: 0.0, output: 0.0 }
+
+escalation:
+  # If an agent's manifest allows it and confidence < threshold, rerun once on "strong".
+  confidence_threshold: 0.6
+  max_retries: 1

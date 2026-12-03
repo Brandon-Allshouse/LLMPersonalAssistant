@@ -1,1 +1,138 @@
-# LLMPersonalAssistant
+# Alfred: a personal agent system
+
+Alfred is a personal assistant with a butler persona. One **orchestrator** (Alfred) talks to the owner
+over Discord DMs and a wake-word microphone. It hands focused jobs to small, isolated **agents**
+(weather, briefing, read-only email, reminders, recipes and shopping list, Pi caretaker).
+**Agents never talk to each other.** All data passes through Alfred.
+
+It is developed on a Windows laptop (Docker Desktop + WSL2) and deployed to a Raspberry Pi 5.
+The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the coding standards are in [`CLAUDE.md`](CLAUDE.md).
+
+## Build status
+
+| Phase | Scope | Status |
+|---|---|---|
+| 0 | Repo skeleton, `.env.example`, `bootstrap.ps1`, hello-world orchestrator | ✅ done |
+| 1 | SDK, manifests, `new_agent.py`, `gen_compose.py`, registry, egress proxy, `echo` agent | ✅ done |
+| 2 | Discord bot, persona, LLM gateway (Claude Pro login), usage caps, audit log | next |
+| 3–11 | Reminders, weather, recipes, email, briefing, voice, status page, caretaker, hardening, Pi | planned |
+
+## Architecture
+
+```
+            Discord DMs (owner only)        USB mic + wake word
+                     │                            │
+                     ▼                            ▼
+              ┌──────────────┐            ┌──────────────┐
+              │    ALFRED    │◄───────────│ Voice service│
+              │ orchestrator │            └──────────────┘
+              │ + LLM gateway│
+              └─┬───┬───┬───┬┘
+     net_weather│   │   │   │net_caretaker      each net_<agent> is internal: true,
+                ▼   ▼   ▼   ▼                   shared only by Alfred, that agent
+             weather  email  ...                and (if needed) the egress proxy
+                │
+                └──► egress proxy ──► only the domains in that agent's manifest
+```
+
+* Each agent runs in its **own container** on its **own internal network** (`net_<name>`, a fixed `/24` in `10.231.0.0/16`).
+* Agents reach the internet **only** through the Squid egress proxy. It allows each agent's subnet to reach only the
+  domains in that agent's `agent.yaml`, and it refuses private, loopback, link-local, CGNAT (Tailscale) and metadata addresses.
+* Agents never hold the Discord token or Claude credentials. Model calls go through Alfred's LLM gateway (port 8200 on
+  agent networks) with a per-agent token.
+* Every agent container is non-root, with a read-only root filesystem, `cap_drop: ALL`, `no-new-privileges`, memory and
+  pid limits, capped logs, no Docker socket and no host mounts.
+* Alfred's owner-facing API (port 8100) is published to **127.0.0.1 only**, needs `STATUS_PAGE_TOKEN`, and refuses
+  any request from an agent subnet.
+
+## Quick start (Windows laptop, `PROFILE=dev`)
+
+Requirements: Docker Desktop (WSL2 backend, running), Python 3.11+, Git.
+
+```powershell
+git clone https://github.com/Brandon-Allshouse/LLMPersonalAssistant.git
+cd LLMPersonalAssistant
+powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
+```
+
+On first run the script creates `.env` from `.env.example` with a random `STATUS_PAGE_TOKEN` and creates
+`config/owner.yaml`. It then tells you which settings are still missing (by name only). Fill them in and run it again.
+
+Check it is running:
+
+```powershell
+curl http://127.0.0.1:8100/health
+# list discovered agents (token is in your .env)
+curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/agents
+```
+
+## Owner setup checklist
+
+- [ ] **Claude Pro login.** The gateway's `subscription` backend uses it. You sign in once on each machine (Phase 2).
+      Optional later: an Anthropic API key with a monthly spending limit, for the `api` backend.
+- [ ] **Discord.** In the Developer Portal, create an application and bot and copy the bot token into `DISCORD_BOT_TOKEN`.
+      Enable the **Message Content intent** if needed. Invite the bot to a private server so DMs work. Copy **your**
+      user ID (Developer Mode → right-click yourself → Copy User ID) into `OWNER_DISCORD_ID`.
+- [ ] Email: the IMAP host and an **app password**, not your main password (Phase 5).
+- [ ] Optional: a secret calendar ICS URL (Phase 6).
+- [ ] `config/owner.yaml`: name, `address_as: "Master Brandon"`, timezone, **location**, RSS feeds, default servings, food preferences.
+- [ ] USB microphone (and laptop speakers for `dev`).
+- [ ] Windows: Docker Desktop with WSL2, Python 3.11+, Git.
+- [ ] Pi: Tailscale, for remote access to the status page.
+- [ ] Optional: a cloud speech-to-text API key.
+
+**Secrets:** `.env`, `agents/*/.env`, `config/owner.yaml` and everything in `data/` are git-ignored. Keep copies of
+your `.env` files in a password manager. Only `.env.example` files, which hold placeholders, are committed.
+
+## Adding an agent
+
+```powershell
+.venv\Scripts\python tools\new_agent.py pantry   # 1. scaffold from agents/_template
+#   2. edit agents/pantry/agent.yaml, skill.md, schema.json, app/main.py
+.venv\Scripts\python tools\gen_compose.py        # 3. regenerate compose, proxy rules, tokens
+docker compose up -d --build                     # 4. Alfred discovers it automatically
+.venv\Scripts\python tools\isolation_test.py     # 5. must pass before the agent is enabled
+```
+
+`agent.yaml` is the **only** source of truth for an agent's permissions: task types, tools, egress domains, secrets,
+model tier, budget and proposed actions. The SDK refuses to register a tool the manifest doesn't list. Alfred only sends
+the task types it declares, and validates every result against the agent's `schema.json`.
+
+**Never hand-edit** `docker-compose.yml`, `egress-proxy/generated/rules.conf` or `config/subnets.lock.yaml`. They are
+generated. Edit `compose.base.yml` or the manifests instead. `python tools/gen_compose.py --check` fails if they are stale.
+
+## Repository layout
+
+```
+compose.base.yml        hand-written core services (orchestrator, egress proxy)
+docker-compose.yml      GENERATED: base + one service and network per agent
+config/                 models.yaml, budget.yaml, owner.example.yaml, subnets.lock.yaml
+sdk/alfred_agent/       shared agent library: HTTP server, auth, manifest, tools, gateway client, logging
+orchestrator/           Alfred: app/ (registry, API, later Discord, gateway, scheduler...) + skill.md
+egress-proxy/           Squid image, base policy (squid.conf), generated/rules.conf
+agents/_template/       what new_agent.py copies
+agents/echo/            Phase 1 sample agent
+tools/                  new_agent.py, gen_compose.py, isolation_test.py
+scripts/                bootstrap.ps1 (Windows); bootstrap.sh and backup.sh arrive with Phase 10
+tests/                  host-side pytest suite
+data/                   git-ignored runtime state: generated tokens, sqlite, voice models, logs
+```
+
+## Development
+
+```powershell
+.venv\Scripts\python -m pytest                 # unit tests (no network, no real secrets)
+.venv\Scripts\python tools\gen_compose.py --check
+.venv\Scripts\python tools\isolation_test.py   # with the stack running
+docker compose logs -f orchestrator
+```
+
+## Move from laptop to Pi
+
+> Completed in Phase 10; `bootstrap.sh` is not written yet. The intended flow is:
+
+1. Flash Raspberry Pi OS (64-bit) and clone this repository.
+2. Copy your `.env`, `agents/*/.env` and `config/owner.yaml` from your password manager.
+3. Set `PROFILE=pi` and `AUDIO_OUTPUT=discord` in `.env`.
+4. Run `scripts/bootstrap.sh`. It installs Docker, log caps, the timezone, unattended upgrades and Tailscale, then runs
+   the one-time Claude login inside the orchestrator container.

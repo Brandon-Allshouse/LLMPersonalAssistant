@@ -1,0 +1,26 @@
+# Owner profile. Copy to config/owner.yaml (git-ignored) and edit.
+# Bootstrap does the copy for you if owner.yaml is missing.
+
+owner_name: Brandon            # used in logs and prompts
+address_as: "Master Brandon"   # how Alfred addresses the owner
+timezone: America/New_York     # IANA name; reminders and schedules use it
+
+location:                      # used by the Weather agent (Open-Meteo)
+  name: "New York, NY"
+  latitude: 40.7128
+  longitude: -74.0060
+
+units:
+  temperature: fahrenheit      # fahrenheit | celsius
+  wind_speed: mph              # mph | kmh
+
+recipes:
+  default_servings: 2
+
+food_preferences: []           # e.g. ["no mushrooms"]; memory adds more at runtime
+
+rss_feeds: []                  # Briefing headlines, e.g. ["https://feeds.npr.org/1001/rss.xml"]
+
+briefing:
+  scheduled_text_enabled: false   # text-only Discord briefing; never audio
+  scheduled_time: "07:30"
