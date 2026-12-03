@@ -17,3 +17,8 @@ schedule: []
 budget_usd_per_day: 0
 mem_limit: 128m
 output_schema: schema.json
+payload_schema:
+  type: object
+  required: [text]
+  properties:
+    text: {type: string, description: "Text to echo back."}

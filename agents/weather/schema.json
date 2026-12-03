@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "weather result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["kind", "location", "units", "summary"],
+  "properties": {
+    "kind": {"enum": ["current", "forecast", "will_it_rain", "what_to_wear"]},
+    "location": {"type": "string", "maxLength": 100},
+    "units": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["temperature", "wind_speed", "precipitation"],
+      "properties": {
+        "temperature": {"type": "string", "maxLength": 4},
+        "wind_speed": {"type": "string", "maxLength": 6},
+        "precipitation": {"type": "string", "maxLength": 6}
+      }
+    },
+    "summary": {"type": "string", "maxLength": 500},
+    "current": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "time": {"type": "string"},
+        "temperature": {"type": "number"},
+        "feels_like": {"type": "number"},
+        "conditions": {"type": "string"},
+        "wind_speed": {"type": "number"},
+        "humidity": {"type": "number"},
+        "precipitation": {"type": "number"}
+      }
+    },
+    "days": {
+      "type": "array",
+      "maxItems": 7,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "date": {"type": "string"},
+          "conditions": {"type": "string"},
+          "high": {"type": "number"},
+          "low": {"type": "number"},
+          "rain_chance": {"type": ["number", "null"]},
+          "precipitation": {"type": ["number", "null"]},
+          "uv_index": {"type": ["number", "null"]},
+          "wind_max": {"type": ["number", "null"]},
+          "sunrise": {"type": "string"},
+          "sunset": {"type": "string"}
+        }
+      }
+    },
+    "rain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["likely", "day"],
+      "properties": {
+        "likely": {"type": "boolean"},
+        "day": {"type": "string"},
+        "max_chance": {"type": ["number", "null"]},
+        "windows": {
+          "type": "array",
+          "maxItems": 24,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "start": {"type": "string"},
+              "end": {"type": "string"},
+              "max_chance": {"type": "number"}
+            }
+          }
+        }
+      }
+    },
+    "advice": {"type": "array", "maxItems": 8, "items": {"type": "string", "maxLength": 200}}
+  }
+}

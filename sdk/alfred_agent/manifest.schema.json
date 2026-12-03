@@ -5,27 +5,63 @@
   "description": "The ONLY source of truth for an agent's permissions. Validated by the SDK at startup and by tools/gen_compose.py at generation time.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["name", "description", "version", "model_tier", "task_types", "tools", "egress", "secrets", "output_schema"],
+  "required": [
+    "name",
+    "description",
+    "version",
+    "model_tier",
+    "task_types",
+    "tools",
+    "egress",
+    "secrets",
+    "output_schema"
+  ],
   "properties": {
     "name": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{1,30}$",
       "description": "Must equal the agent's folder name."
     },
-    "description": {"type": "string", "minLength": 10, "maxLength": 300},
-    "version": {"type": "integer", "minimum": 1},
-    "model_tier": {"enum": ["none", "small", "strong"]},
-    "escalation_allowed": {"type": "boolean", "default": false},
+    "description": {
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 300
+    },
+    "version": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "model_tier": {
+      "enum": [
+        "none",
+        "small",
+        "strong"
+      ]
+    },
+    "escalation_allowed": {
+      "type": "boolean",
+      "default": false
+    },
     "task_types": {
-      "type": "array", "minItems": 1, "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,40}$"}
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,40}$"
+      }
     },
     "tools": {
-      "type": "array", "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,40}$"}
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,40}$"
+      }
     },
     "egress": {
-      "type": "array", "uniqueItems": true,
+      "type": "array",
+      "uniqueItems": true,
       "description": "Exact hostnames reachable through the egress proxy. No IPs, no wildcards, no ports.",
       "items": {
         "type": "string",
@@ -34,12 +70,20 @@
       }
     },
     "secrets": {
-      "type": "array", "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,63}$"}
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z][A-Z0-9_]{1,63}$"
+      }
     },
     "proposed_actions": {
-      "type": "array", "uniqueItems": true,
-      "items": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,40}$"},
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z][a-z0-9_]{0,40}$"
+      },
       "default": []
     },
     "schedule": {
@@ -48,17 +92,47 @@
       "items": {
         "type": "object",
         "additionalProperties": false,
-        "required": ["cron", "task_type"],
+        "required": [
+          "cron",
+          "task_type"
+        ],
         "properties": {
-          "cron": {"type": "string", "maxLength": 100},
-          "task_type": {"type": "string"},
-          "payload": {"type": "object"}
+          "cron": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "task_type": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "object"
+          }
         }
       }
     },
-    "budget_usd_per_day": {"type": "number", "minimum": 0, "maximum": 5},
-    "mem_limit": {"type": "string", "pattern": "^[0-9]{2,4}m$", "default": "256m"},
-    "pids_limit": {"type": "integer", "minimum": 16, "maximum": 512, "default": 64},
-    "output_schema": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+\\.json$"}
+    "budget_usd_per_day": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 5
+    },
+    "mem_limit": {
+      "type": "string",
+      "pattern": "^[0-9]{2,4}m$",
+      "default": "256m"
+    },
+    "pids_limit": {
+      "type": "integer",
+      "minimum": 16,
+      "maximum": 512,
+      "default": 64
+    },
+    "output_schema": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.-]+\\.json$"
+    },
+    "payload_schema": {
+      "type": "object",
+      "description": "Optional JSON Schema for the task payload. Alfred's router shows it to the model so it sends exactly these fields."
+    }
   }
 }

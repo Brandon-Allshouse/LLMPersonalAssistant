@@ -1,0 +1,26 @@
+# Manifest for the reminders agent. The ONLY source of truth for its permissions.
+# Turns the owner's words into a structured reminder. Alfred stores, schedules
+# and delivers it; this agent never stores anything and has no internet.
+
+name: reminders
+description: "Turns a request like 'remind me to call Mom Sunday at 5' or 'remind me to pay rent on the 1st of every month' into a structured reminder (text, due time, repeat). Use for creating reminders only; Alfred lists and cancels them himself."
+version: 1
+model_tier: small
+escalation_allowed: false
+task_types: [parse]
+tools: []
+egress: []
+secrets: []
+proposed_actions: []
+schedule: []
+budget_usd_per_day: 0.02
+mem_limit: 128m
+output_schema: schema.json
+# What Alfred's router must send. Shown to the model as the tool's payload shape.
+payload_schema:
+  type: object
+  required: [text]
+  properties:
+    text:
+      type: string
+      description: "The complete reminder request in the owner's words, including what and when, e.g. 'call Mom every Sunday at 5pm' or 'stretch in 2 minutes'."

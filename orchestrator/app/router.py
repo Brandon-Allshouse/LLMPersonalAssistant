@@ -30,12 +30,22 @@ from .audit import AuditLog
 from .costs import BudgetExceeded
 from .db import Database
 from .llm_gateway import GatewayUnavailable, LLMGateway
+from .reminders import ReminderStore, describe
 
 log = logging.getLogger("alfred.router")
 
 MAX_MODEL_ROUNDS = 4
 MAX_INPUT_CHARS = 4000
 TOOL_PREFIX = "agent_"
+
+# Alfred's own tools: they act on his own database, so no agent (and no extra
+# model call) is involved. Kept after agent tools and byte-stable for caching.
+BUILTIN_TOOLS = [
+    {"name": "list_reminders", "description": "List the owner's upcoming reminders (id, text, due time, repeat).",
+     "input_schema": {"type": "object", "properties": {}}},
+    {"name": "cancel_reminder", "description": "Cancel one upcoming reminder by its id (from list_reminders).",
+     "input_schema": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}},
+]
 
 
 def render_persona(template: str, owner: dict[str, Any]) -> str:
@@ -57,11 +67,15 @@ class Alfred:
         tier: Model tier for routing and replies (``router_tier`` in models.yaml).
         history_turns: How many recent messages to include as context.
         history_window_s: Ignore history older than this.
+        reminders: Reminder store; enables storing parsed reminders and the
+            list/cancel built-in tools.
     """
 
     def __init__(self, gateway: LLMGateway, registry: AgentRegistry, db: Database, audit: AuditLog,
                  owner: dict[str, Any], persona_template: str, tier: str = "small",
-                 history_turns: int = 6, history_window_s: int = 3 * 3600) -> None:
+                 history_turns: int = 6, history_window_s: int = 3 * 3600,
+                 reminders: ReminderStore | None = None) -> None:
+        self.reminders = reminders
         self._gateway = gateway
         self._registry = registry
         self._db = db
@@ -93,20 +107,53 @@ class Alfred:
                     "type": "object",
                     "properties": {
                         "task_type": {"type": "string", "enum": list(info.task_types)},
-                        "payload": {"type": "object", "description": "Details the agent needs for this task."},
+                        "payload": info.payload_schema or {"type": "object",
+                                                           "description": "Details the agent needs for this task."},
                     },
                     "required": ["task_type"],
                 },
             })
+        if self.reminders is not None:
+            out.extend(BUILTIN_TOOLS)
         return out
 
-    def _owner_context(self) -> TaskContext:
-        """The minimal owner facts shared with agents."""
+    @property
+    def timezone(self) -> str:
+        """Owner's timezone name."""
+        return str(self.owner.get("timezone", "UTC"))
+
+    def task_context(self) -> TaskContext:
+        """What agents get: minimal owner facts, plus the current local time."""
         keep = ("address_as", "timezone", "location", "units")
-        return TaskContext(owner={k: self.owner[k] for k in keep if k in self.owner})
+        now = dt.datetime.now(self._tz).isoformat(timespec="minutes")
+        return TaskContext(owner={k: self.owner[k] for k in keep if k in self.owner},
+                           upstream={"now": now, "timezone": self.timezone})
+
+    def _builtin(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
+        """Run one of Alfred's own tools."""
+        assert self.reminders is not None
+        if name == "list_reminders":
+            items = [describe(r) for r in self.reminders.upcoming()]
+            return json.dumps({"reminders": items or "none"}, ensure_ascii=False), False
+        rid = args.get("id")
+        if not isinstance(rid, int):
+            return "id must be an integer from list_reminders.", True
+        ok = self.reminders.cancel(rid)
+        self._audit.record("reminder_cancelled" if ok else "reminder_cancel_failed", "owner", id=rid)
+        return json.dumps({"cancelled": ok, "id": rid}), not ok
+
+    def _store_reminder(self, result: dict[str, Any]) -> dict[str, Any]:
+        """Persist a parsed reminder; returns facts for the tool result."""
+        assert self.reminders is not None
+        rem = self.reminders.add(result["text"], result["due_at"], self.timezone, result.get("repeat", "none"),
+                                 int(result.get("lead_time_min", 0)))
+        self._audit.record("reminder_created", "owner", id=rem.id, repeat=rem.repeat)
+        return {"stored": True, "id": rem.id, "due": rem.local_due().strftime("%A %d %B, %H:%M")}
 
     async def _run_tool(self, name: str, args: dict[str, Any]) -> tuple[str, bool]:
         """Dispatch one tool call; return (tool_result text, is_error)."""
+        if self.reminders is not None and name in {t["name"] for t in BUILTIN_TOOLS}:
+            return self._builtin(name, args)
         if not name.startswith(TOOL_PREFIX):
             return "Unknown tool.", True
         agent = name[len(TOOL_PREFIX):]
@@ -115,7 +162,7 @@ class Alfred:
         if not isinstance(task_type, str) or not isinstance(payload, dict):
             return "task_type must be a string and payload an object.", True
         try:
-            resp = await self._registry.dispatch(agent, task_type, payload, self._owner_context())
+            resp = await self._registry.dispatch(agent, task_type, payload, self.task_context())
         except DispatchError as exc:
             self._audit.record("task_failed", agent, type=task_type, error=str(exc))
             return f"The {agent} agent could not do that: {exc}", True
@@ -124,6 +171,11 @@ class Alfred:
                 "confidence": resp.confidence}
         if resp.proposed_action:
             body["proposed_action"] = resp.proposed_action.model_dump()
+        if agent == "reminders" and task_type == "parse" and resp.status.value == "ok" and self.reminders:
+            try:
+                body["alfred"] = self._store_reminder(resp.result)
+            except ValueError as exc:
+                return f"The reminder could not be saved: {exc}", True
         return json.dumps(body, ensure_ascii=False), False
 
     # ---------------------------------------------------------------- history

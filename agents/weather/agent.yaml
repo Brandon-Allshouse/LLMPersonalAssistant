@@ -1,0 +1,26 @@
+# Manifest for the weather agent. The ONLY source of truth for its permissions.
+# Plain code only: Open-Meteo returns structured data, so no model call is
+# needed. Alfred turns the result into his own words.
+
+name: weather
+description: "Current weather and forecasts for the owner's location: conditions now, today/tomorrow/7-day forecast, whether it will rain (and when), and what to wear. On demand only."
+version: 1
+model_tier: none
+escalation_allowed: false
+task_types: [current, forecast, will_it_rain, what_to_wear]
+tools: [get_forecast]
+egress:
+  - api.open-meteo.com      # free, no API key
+secrets: []
+proposed_actions: []
+schedule: []
+budget_usd_per_day: 0
+mem_limit: 128m
+output_schema: schema.json
+payload_schema:
+  type: object
+  properties:
+    day:
+      type: string
+      enum: [today, tomorrow, week]
+      description: "Which day (forecast, will_it_rain). Default today."

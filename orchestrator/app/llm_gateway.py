@@ -71,6 +71,8 @@ class CompletionRequest(BaseModel):
     tier: Tier | None = None
     max_tokens: int | None = Field(default=None, ge=1, le=8192)
     cache_key: str | None = Field(default=None, max_length=200)
+    # Structured output: the model's reply is guaranteed to be JSON matching this schema.
+    json_schema: dict[str, Any] | None = None
 
 
 @dataclass
@@ -199,7 +201,8 @@ class LLMGateway:
         window.append(now)
 
     def _build_kwargs(self, tier: str, system: str | None, messages: list[dict[str, Any]],
-                      max_tokens: int | None, tools: list[dict[str, Any]] | None) -> dict[str, Any]:
+                      max_tokens: int | None, tools: list[dict[str, Any]] | None,
+                      json_schema: dict[str, Any] | None = None) -> dict[str, Any]:
         cfg = self.tier_config(tier)
         kwargs: dict[str, Any] = {
             "model": cfg["model"],
@@ -215,13 +218,19 @@ class LLMGateway:
             kwargs["tools"] = tools
         if cfg.get("thinking"):
             kwargs["thinking"] = {"type": cfg["thinking"]}
+        output_config: dict[str, Any] = {}
         if cfg.get("effort"):
-            kwargs["output_config"] = {"effort": cfg["effort"]}
+            output_config["effort"] = cfg["effort"]
+        if json_schema:
+            output_config["format"] = {"type": "json_schema", "schema": json_schema}
+        if output_config:
+            kwargs["output_config"] = output_config
         return kwargs
 
     async def complete(self, caller: str, *, tier: str, messages: list[dict[str, Any]],
                        system: str | None = None, max_tokens: int | None = None,
-                       tools: list[dict[str, Any]] | None = None, cache_key: str | None = None) -> LLMResult:
+                       tools: list[dict[str, Any]] | None = None, cache_key: str | None = None,
+                       json_schema: dict[str, Any] | None = None) -> LLMResult:
         """Make one model call on behalf of ``caller``.
 
         Raises:
@@ -235,7 +244,7 @@ class LLMGateway:
 
         ck = None
         if cache_key:
-            body = json.dumps([tier, system, messages, max_tokens], sort_keys=True)
+            body = json.dumps([tier, system, messages, max_tokens, json_schema], sort_keys=True)
             ck = f"{caller}:{cache_key}:{hashlib.sha256(body.encode()).hexdigest()}"
             hit = self._answer_cache.get(ck)
             if hit and hit[0] > time.time():
@@ -243,7 +252,7 @@ class LLMGateway:
                 return LLMResult(**{**hit[1].__dict__, "cached_answer": True})
 
         await self._tracker.check(caller)
-        kwargs = self._build_kwargs(tier, system, messages, max_tokens, tools)
+        kwargs = self._build_kwargs(tier, system, messages, max_tokens, tools, json_schema)
         try:
             resp = await self._backend.create(**kwargs)
         except anthropic.APIError as exc:

@@ -61,3 +61,9 @@ def test_yaml_is_safe_loaded(make_agent) -> None:
     (d / "agent.yaml").write_text("!!python/object/apply:os.system ['echo pwned']\n", encoding="utf-8")
     with pytest.raises(ManifestError, match="invalid YAML"):
         load_manifest(d)
+
+
+def test_payload_schema_validated(make_agent) -> None:
+    assert load_manifest(make_agent(payload_schema={"type": "object"})).payload_schema == {"type": "object"}
+    with pytest.raises(ManifestError, match="payload_schema"):
+        load_manifest(make_agent("demo_bad", payload_schema={"type": "not-a-type"}))

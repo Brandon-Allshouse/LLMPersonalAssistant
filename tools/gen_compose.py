@@ -197,6 +197,7 @@ def build_registry(manifests: list[Manifest]) -> dict[str, Any]:
             "egress": list(m.egress), "proposed_actions": list(m.proposed_actions),
             "schedule": list(m.schedule), "budget_usd_per_day": m.budget_usd_per_day,
             "url": f"http://agent-{m.name}:{AGENT_PORT}", "output_schema": m.output_schema,
+            "payload_schema": m.payload_schema,
         } for m in manifests],
     }
 
@@ -263,7 +264,6 @@ def generate(check: bool = False) -> int:
     for n in names:
         _write(agent_env_dir / f"{n}.env",
                f"ALFRED_TASK_SECRET={tokens[n]['task_secret']}\nALFRED_GATEWAY_TOKEN={tokens[n]['gateway_token']}\n")
-    (ROOT / "data" / "orchestrator").mkdir(parents=True, exist_ok=True)
 
     print(f"generated compose for {len(names)} agent(s): {', '.join(names) or '(none)'}")
     for m in manifests:

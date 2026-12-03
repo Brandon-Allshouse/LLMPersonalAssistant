@@ -114,3 +114,10 @@ def test_registry_contains_no_secrets(manifests) -> None:
 
 def test_committed_output_is_current() -> None:
     assert gen_compose.generate(check=True) == 0, "run: python tools/gen_compose.py"
+
+
+def test_orchestrator_data_is_a_named_volume(base, manifests) -> None:
+    """SQLite needs real locking: /data must not be a host bind mount (breaks on Docker Desktop)."""
+    compose = gen_compose.build_compose(base, manifests, gen_compose.allocate_subnets(["alpha", "beta"], {}))
+    data = [v for v in compose["services"]["orchestrator"]["volumes"] if v.endswith(":/data")]
+    assert data == ["orchestrator_data:/data"] and "orchestrator_data" in compose["volumes"]

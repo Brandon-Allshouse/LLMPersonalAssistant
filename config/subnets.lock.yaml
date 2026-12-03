@@ -2,3 +2,5 @@
 pool: 10.231.0.0/16
 subnets:
   echo: 10.231.1.0/24
+  reminders: 10.231.2.0/24
+  weather: 10.231.3.0/24

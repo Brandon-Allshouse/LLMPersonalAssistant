@@ -23,7 +23,9 @@ from discord import app_commands
 
 from .agent_registry import AgentRegistry
 from .audit import AuditLog
+from .agent_registry import DispatchError
 from .costs import UsageTracker
+from .reminders import Reminder, ReminderStore, describe
 from .router import Alfred
 
 log = logging.getLogger("alfred.discord")
@@ -33,10 +35,36 @@ DISCORD_LIMIT = 2000
 # Commands that arrive with later phases; they answer politely until then.
 COMING_LATER = {
     "brief": ("Your daily briefing", "Phase 6"),
-    "weather": ("The weather", "Phase 3"),
-    "reminders": ("Your reminders", "Phase 3"),
     "list": ("The shopping list", "Phase 4"),
 }
+
+# Reminder buttons. custom_id = "rem:<id>:<action>"; handled in on_interaction so
+# they keep working after a restart (no in-memory View needed).
+SNOOZE_ACTIONS = {"done": "Done", "10m": "10 min", "1h": "1 hour", "tmrw": "Tomorrow"}
+
+
+def parse_reminder_button(custom_id: str) -> tuple[int, str] | None:
+    """'rem:12:10m' -> (12, '10m'); anything else -> None."""
+    parts = custom_id.split(":")
+    if len(parts) != 3 or parts[0] != "rem" or not parts[1].isdigit() or parts[2] not in SNOOZE_ACTIONS:
+        return None
+    return int(parts[1]), parts[2]
+
+
+def reminder_view(rid: int) -> discord.ui.View:
+    """The Done / 10 min / 1 hour / Tomorrow buttons for one reminder."""
+    view = discord.ui.View(timeout=None)
+    for action, label in SNOOZE_ACTIONS.items():
+        style = discord.ButtonStyle.success if action == "done" else discord.ButtonStyle.secondary
+        view.add_item(discord.ui.Button(label=label, style=style, custom_id=f"rem:{rid}:{action}"))
+    return view
+
+
+def format_weather(now: dict[str, Any], today: dict[str, Any], address: str) -> str:
+    """Plain-code weather summary for /weather (no model call)."""
+    loc = now.get("location", "")
+    lines = [f"**Weather for {loc}**", f"Now: {now.get('summary', '')}", f"Today: {today.get('summary', '')}"]
+    return "\n".join(lines) + f"\nAt your service, {address}."
 
 
 def is_owner_dm(author_id: int, owner_id: int, is_dm: bool, is_bot: bool) -> bool:
@@ -93,8 +121,9 @@ def format_agents(registry: AgentRegistry) -> str:
 HELP_TEXT = (
     "Talk to me in plain words here in DMs. Commands:\n"
     "`/status` health and spending · `/cost` usage per agent · `/agents` installed agents\n"
+    "`/weather` now and today · `/reminders` upcoming reminders\n"
     "`/pause <agent>` · `/resume <agent>` · `/help`\n"
-    "Coming with later phases: `/weather`, `/reminders`, `/list`, `/brief`."
+    "Coming with later phases: `/list`, `/brief`."
 )
 
 
@@ -108,10 +137,11 @@ class AlfredBot(discord.Client):
         tracker: Usage tracker (``/cost``).
         audit: Audit log.
         set_paused: Callback persisting an agent's paused state.
+        reminders: Reminder store (delivery buttons, /reminders).
     """
 
     def __init__(self, owner_id: int, alfred: Alfred, registry: AgentRegistry, tracker: UsageTracker,
-                 audit: AuditLog, set_paused: Callable[[str, bool], None]) -> None:
+                 audit: AuditLog, set_paused: Callable[[str, bool], None], reminders: ReminderStore) -> None:
         intents = discord.Intents.none()
         intents.guilds = True       # not privileged; discord.py needs it for consistent state
         intents.dm_messages = True
@@ -123,6 +153,7 @@ class AlfredBot(discord.Client):
         self.tracker = tracker
         self.audit = audit
         self._set_paused = set_paused
+        self.reminders = reminders
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
 
@@ -159,6 +190,45 @@ class AlfredBot(discord.Client):
                 await user.send(chunk)
         except discord.DiscordException:
             log.exception("could not deliver alert to owner")
+
+    # ------------------------------------------------------------- reminders
+    async def deliver_reminder(self, rem: Reminder) -> bool:
+        """Send a due reminder as a text DM with snooze buttons. Text only, never audio."""
+        if not self.is_ready():
+            return False  # retried on the next scheduler tick
+        try:
+            user = self.get_user(self.owner_id) or await self.fetch_user(self.owner_id)
+            await user.send(f"⏰ **Reminder:** {rem.text}", view=reminder_view(rem.id))
+            return True
+        except discord.DiscordException:
+            log.exception("could not deliver reminder", extra={"reminder": rem.id})
+            return False
+
+    async def on_interaction(self, interaction: discord.Interaction) -> None:
+        """Handle reminder buttons (slash commands are handled by the command tree)."""
+        if interaction.type != discord.InteractionType.component:
+            return
+        parsed = parse_reminder_button(str((interaction.data or {}).get("custom_id", "")))
+        if parsed is None:
+            return
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message("This butler is in private service.", ephemeral=True)
+            return
+        rid, action = parsed
+        rem = self.reminders.get(rid)
+        if rem is None:
+            await interaction.response.edit_message(content="That reminder no longer exists.", view=None)
+            return
+        if action == "done":
+            self.reminders.done(rid)
+            text = f"✅ ~~{rem.text}~~"
+        else:
+            new = (self.reminders.snooze_tomorrow(rid) if action == "tmrw"
+                   else self.reminders.snooze(rid, 600 if action == "10m" else 3600))
+            when = new.local_due().strftime("%a %H:%M") if new else "later"
+            text = f"💤 {rem.text}: snoozed until {when}"
+        self.audit.record("reminder_button", "owner", id=rid, action=action)
+        await interaction.response.edit_message(content=text, view=None)
 
     # -------------------------------------------------------------- commands
     def _register_commands(self) -> None:
@@ -221,6 +291,28 @@ class AlfredBot(discord.Client):
         async def resume_cmd(interaction: discord.Interaction, agent: str) -> None:
             if await guard(interaction, "resume"):
                 await set_paused(interaction, agent, False)
+
+        @command("reminders", "Upcoming reminders")
+        async def reminders_cmd(interaction: discord.Interaction) -> None:
+            if await guard(interaction, "reminders"):
+                items = [describe(r) for r in self.reminders.upcoming()]
+                body = "\n".join(items) if items else "No reminders pending."
+                await interaction.response.send_message(f"**Upcoming reminders**\n{body}")
+
+        @command("weather", "Weather now and today")
+        async def weather_cmd(interaction: discord.Interaction) -> None:
+            if not await guard(interaction, "weather"):
+                return
+            await interaction.response.defer(thinking=True)
+            ctx = self.alfred.task_context()
+            try:
+                now = await self.registry.dispatch("weather", "current", {}, ctx)
+                today = await self.registry.dispatch("weather", "forecast", {"day": "today"}, ctx)
+                text = format_weather(now.result, today.result, self.alfred.address)
+            except DispatchError:
+                log.exception("weather command failed")
+                text = f"The weather service isn't answering just now, {self.alfred.address}."
+            await interaction.followup.send(text)
 
         def later(name: str, what: str, phase: str) -> None:
             @command(name, f"{what} (coming in {phase})")

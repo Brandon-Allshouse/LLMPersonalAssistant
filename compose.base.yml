@@ -31,7 +31,9 @@ services:
     volumes:
       - ./config:/config:ro
       - ./data/runtime/orchestrator:/run/alfred:ro
-      - ./data/orchestrator:/data
+      # Named volume, not a bind mount: SQLite needs real file locking, which
+      # Docker Desktop's Windows file share does not provide.
+      - orchestrator_data:/data
     mem_limit: 512m
     pids_limit: 128
     networks:
@@ -48,6 +50,9 @@ services:
     pids_limit: 64
     networks:
       net_egress: {}
+
+volumes:
+  orchestrator_data: {}
 
 networks:
   # Orchestrator's own network: internet access for Discord and Claude.

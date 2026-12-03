@@ -30,12 +30,18 @@ services:
     volumes:
     - ./config:/config:ro
     - ./data/runtime/orchestrator:/run/alfred:ro
-    - ./data/orchestrator:/data
+    - orchestrator_data:/data
     mem_limit: 512m
     pids_limit: 128
     networks:
       net_alfred: {}
       net_echo:
+        aliases:
+        - alfred
+      net_reminders:
+        aliases:
+        - alfred
+      net_weather:
         aliases:
         - alfred
   egress-proxy:
@@ -65,6 +71,7 @@ services:
     networks:
       net_egress: {}
       net_echo: {}
+      net_weather: {}
   agent-echo:
     build:
       context: .
@@ -98,12 +105,78 @@ services:
       no_proxy: alfred,localhost,127.0.0.1
     networks:
       net_echo: {}
-    logging:
+    logging: &id001
       driver: json-file
       options:
         max-size: 10m
         max-file: '3'
     restart: unless-stopped
+  agent-reminders:
+    build:
+      context: .
+      dockerfile: agents/reminders/Dockerfile
+      args:
+        AGENT: reminders
+    image: alfred/agent-reminders:latest
+    user: 10001:10001
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    mem_limit: 128m
+    pids_limit: 64
+    env_file:
+    - path: agents/reminders/.env
+      required: false
+    - path: data/runtime/agents/reminders.env
+      required: true
+    environment:
+      AGENT_NAME: reminders
+      ALFRED_GATEWAY_URL: http://alfred:8200
+    networks:
+      net_reminders: {}
+    logging: *id001
+    restart: unless-stopped
+  agent-weather:
+    build:
+      context: .
+      dockerfile: agents/weather/Dockerfile
+      args:
+        AGENT: weather
+    image: alfred/agent-weather:latest
+    user: 10001:10001
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    mem_limit: 128m
+    pids_limit: 64
+    env_file:
+    - path: agents/weather/.env
+      required: false
+    - path: data/runtime/agents/weather.env
+      required: true
+    environment:
+      AGENT_NAME: weather
+      ALFRED_GATEWAY_URL: http://alfred:8200
+      HTTPS_PROXY: http://egress-proxy:3128
+      HTTP_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      NO_PROXY: alfred,localhost,127.0.0.1
+      no_proxy: alfred,localhost,127.0.0.1
+    networks:
+      net_weather: {}
+    logging: *id001
+    restart: unless-stopped
+volumes:
+  orchestrator_data: {}
 networks:
   net_alfred: {}
   net_egress: {}
@@ -114,3 +187,17 @@ networks:
       - subnet: 10.231.1.0/24
     labels:
       alfred.agent: echo
+  net_reminders:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.231.2.0/24
+    labels:
+      alfred.agent: reminders
+  net_weather:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.231.3.0/24
+    labels:
+      alfred.agent: weather

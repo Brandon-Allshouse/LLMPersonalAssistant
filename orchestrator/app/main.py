@@ -38,7 +38,9 @@ from .costs import BudgetExceeded, UsageTracker
 from .db import Database
 from .llm_gateway import (AnthropicBackend, CompletionRequest, GatewayUnavailable, LLMGateway, RateLimited,
                           TierNotAllowed)
+from .reminders import ReminderStore
 from .router import Alfred
+from .scheduler import Scheduler
 
 log = logging.getLogger("alfred")
 
@@ -84,7 +86,7 @@ class AskBody(BaseModel):
 
 
 def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred | None = None,
-                     tracker: UsageTracker | None = None) -> FastAPI:
+                     tracker: UsageTracker | None = None, reminders: ReminderStore | None = None) -> FastAPI:
     """Build the owner-facing API. See module docstring for the security model."""
     app = FastAPI(title="alfred", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -132,6 +134,13 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
             raise HTTPException(status_code=503, detail="not available")
         return tracker.summary()
 
+    @app.get("/api/reminders", dependencies=[Depends(require_owner)])
+    async def list_reminders() -> list[dict[str, Any]]:
+        if reminders is None:
+            raise HTTPException(status_code=503, detail="not available")
+        return [{"id": r.id, "text": r.text, "due": r.local_due().isoformat(timespec="minutes"),
+                 "repeat": r.repeat, "status": r.status} for r in reminders.recent()]
+
     return app
 
 
@@ -160,7 +169,8 @@ def build_gateway_app(registry: AgentRegistry, gateway: LLMGateway | None = None
             tier = gateway.effective_tier(body.tier, info.model_tier)
             res = await gateway.complete(agent, tier=tier, system=body.system,
                                          messages=[m.model_dump() for m in body.messages],
-                                         max_tokens=body.max_tokens, cache_key=body.cache_key)
+                                         max_tokens=body.max_tokens, cache_key=body.cache_key,
+                                         json_schema=body.json_schema)
         except TierNotAllowed:
             return JSONResponse({"detail": "model calls not allowed for this agent"}, status_code=403)
         except (BudgetExceeded, RateLimited) as exc:
@@ -219,10 +229,12 @@ async def serve() -> None:
     gateway = LLMGateway(backend, models, tracker, audit, notifier,
                          rate_limit_per_minute=int(budget.get("rate_limit_per_minute", 10)))
     registry = AgentRegistry(settings.runtime_dir)
-    alfred = Alfred(gateway, registry, db, audit, owner, persona_text, tier=models.get("router_tier", "small"))
+    reminders = ReminderStore(db)
+    alfred = Alfred(gateway, registry, db, audit, owner, persona_text, tier=models.get("router_tier", "small"),
+                    reminders=reminders)
 
     servers = [
-        uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker), host="0.0.0.0",
+        uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker, reminders), host="0.0.0.0",
                                       port=settings.public_port, log_config=None, server_header=False)),
         uvicorn.Server(uvicorn.Config(build_gateway_app(registry, gateway), host="0.0.0.0",
                                       port=settings.gateway_port, log_config=None, server_header=False)),
@@ -238,9 +250,11 @@ async def serve() -> None:
             registry.agents[name].paused = paused
             audit.record("agent_paused" if paused else "agent_resumed", "owner", agent=name)
 
-        bot = AlfredBot(settings.owner_discord_id, alfred, registry, tracker, audit, set_paused)
+        bot = AlfredBot(settings.owner_discord_id, alfred, registry, tracker, audit, set_paused, reminders)
         notifier.sender = bot.notify
         coros.append(bot.start(settings.discord_token))
+        # Reminders go out only as Discord text; with no Discord they wait (stay pending).
+        tasks.append(asyncio.create_task(Scheduler(reminders, bot.deliver_reminder, audit).run()))
     else:
         log.warning("Discord not configured (DISCORD_BOT_TOKEN / OWNER_DISCORD_ID): bot disabled")
 

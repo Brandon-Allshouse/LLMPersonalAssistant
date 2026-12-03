@@ -42,6 +42,7 @@ class GatewayClient:
         tier: str | None = None,
         max_tokens: int | None = None,
         cache_key: str | None = None,
+        json_schema: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Ask the gateway for one model completion.
 
@@ -51,6 +52,8 @@ class GatewayClient:
             tier: ``small`` or ``strong``; the gateway caps it to the manifest.
             max_tokens: Requested cap; the gateway applies its own lower cap.
             cache_key: Optional key the gateway may use to reuse a recent answer.
+            json_schema: Optional JSON Schema; the reply ``text`` is then
+                guaranteed to be JSON matching it (structured output).
 
         Returns:
             The gateway's JSON response (``{"text": ..., "usage": {...}}``).
@@ -67,6 +70,8 @@ class GatewayClient:
             body["max_tokens"] = max_tokens
         if cache_key is not None:
             body["cache_key"] = cache_key
+        if json_schema is not None:
+            body["json_schema"] = json_schema
         headers = {"Authorization": f"Bearer {self._token}", "X-Alfred-Agent": self._agent}
         # trust_env=False: the gateway is on the private network and must never
         # be reached through the egress proxy.

@@ -15,8 +15,9 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 0 | Repo skeleton, `.env.example`, `bootstrap.ps1`, hello-world orchestrator | ✅ done |
 | 1 | SDK, manifests, `new_agent.py`, `gen_compose.py`, registry, egress proxy, `echo` agent | ✅ done |
 | 2 | Discord bot, persona, LLM gateway (Anthropic API key), usage caps, audit log | ✅ done |
-| 3 | Reminders + weather | next |
-| 4–11 | Recipes, email, briefing, voice, status page, caretaker, hardening, Pi | planned |
+| 3 | Reminders (snooze buttons, recurring) + weather (Open-Meteo, no model) | ✅ done |
+| 4 | Recipes + shopping list, approval buttons | next |
+| 5–11 | Email, briefing, voice, status page, caretaker, hardening, Pi | planned |
 
 ## Architecture
 
@@ -89,8 +90,15 @@ your `.env` files in a password manager. Only `.env.example` files, which hold p
 ## Talking to Alfred
 
 DM the bot on Discord. Only `OWNER_DISCORD_ID` gets answers; everyone else, and every server channel, is ignored.
-Slash commands (in the DM): `/status`, `/cost`, `/agents`, `/pause <agent>`, `/resume <agent>`, `/help`.
-`/weather`, `/reminders`, `/list` and `/brief` reply "coming soon" until their phases land.
+Slash commands (in the DM): `/status`, `/cost`, `/agents`, `/weather`, `/reminders`, `/pause <agent>`,
+`/resume <agent>`, `/help`. `/list` and `/brief` reply "coming soon" until their phases land.
+
+* **Reminders:** "remind me to stretch in 2 minutes", "remind me to call Mom every Sunday at 5pm",
+  "what reminders do I have?", "cancel the rent reminder". Due reminders arrive as a Discord text with
+  **Done / 10 min / 1 hour / Tomorrow** buttons. They're stored in SQLite, so they survive restarts, and anything
+  that came due while Alfred was off is delivered when he's back. Reminders never produce audio.
+* **Weather:** "will it rain today?", "what should I wear?", "forecast for the week". Uses the location in
+  `config/owner.yaml`.
 
 Without Discord, the local API works too:
 
@@ -109,6 +117,8 @@ Model calls go through Alfred's LLM gateway, which is tuned to be cheap:
 * **Hard caps** in `config/budget.yaml`: $0.50/day and $5/month overall, plus per-agent daily call and token caps.
   You get a Discord alert at 80% of any cap, and calls are refused at 100%.
 * Agents with a `cache_key` get repeated answers from a 15-minute gateway cache instead of a new model call.
+* **Plain code before models:** the weather agent never calls a model, and "in N minutes/hours" reminders are
+  parsed by rules. Only harder phrasings ("every Sunday at 5") use one small structured-output call.
 
 A typical exchange costs about $0.0001–0.0003. `/cost` shows usage per agent for today and this month.
 
@@ -121,6 +131,9 @@ A typical exchange costs about $0.0001–0.0003. `/cost` shows usage per agent f
 docker compose up -d --build                     # 4. Alfred discovers it automatically
 .venv\Scripts\python tools\isolation_test.py     # 5. must pass before the agent is enabled
 ```
+
+Give the manifest a `payload_schema` describing the fields the agent reads: Alfred's router shows it to the model
+so the right fields are sent.
 
 `agent.yaml` is the **only** source of truth for an agent's permissions: task types, tools, egress domains, secrets,
 model tier, budget and proposed actions. The SDK refuses to register a tool the manifest doesn't list. Alfred only sends
@@ -143,7 +156,8 @@ agents/echo/            Phase 1 sample agent
 tools/                  new_agent.py, gen_compose.py, isolation_test.py
 scripts/                bootstrap.ps1 (Windows); bootstrap.sh and backup.sh arrive with Phase 10
 tests/                  host-side pytest suite
-data/                   git-ignored runtime state: generated tokens, sqlite, voice models, logs
+data/                   git-ignored runtime state: generated tokens (data/runtime), voice models, logs
+                        (Alfred's SQLite database lives in the `alfred_orchestrator_data` Docker volume)
 ```
 
 ## Development

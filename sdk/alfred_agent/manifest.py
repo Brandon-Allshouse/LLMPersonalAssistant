@@ -51,6 +51,7 @@ class Manifest:
     budget_usd_per_day: float = 0.0
     mem_limit: str = "256m"
     pids_limit: int = 64
+    payload_schema: dict[str, Any] | None = None
     raw: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
@@ -95,6 +96,12 @@ def load_manifest(agent_dir: str | Path, *, expected_name: str | None = None) ->
     if unknown_sched:
         raise ManifestError(f"{path}: schedule uses undeclared task types {sorted(unknown_sched)}")
 
+    if "payload_schema" in data:
+        try:
+            jsonschema.Draft202012Validator.check_schema(data["payload_schema"])
+        except jsonschema.SchemaError as exc:
+            raise ManifestError(f"{path}: invalid payload_schema: {exc.message}") from exc
+
     schema_path = agent_dir / data["output_schema"]
     try:
         output_schema = json.loads(schema_path.read_text(encoding="utf-8"))
@@ -120,5 +127,6 @@ def load_manifest(agent_dir: str | Path, *, expected_name: str | None = None) ->
         budget_usd_per_day=float(data.get("budget_usd_per_day", 0.0)),
         mem_limit=data.get("mem_limit", "256m"),
         pids_limit=data.get("pids_limit", 64),
+        payload_schema=data.get("payload_schema"),
         raw=data,
     )

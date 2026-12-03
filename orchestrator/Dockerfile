@@ -8,6 +8,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONPATH=/opt/sdk:/srv
 
 RUN useradd --uid 10001 --create-home --home-dir /home/alfred --shell /usr/sbin/nologin alfred
+# A new named volume mounted at /data inherits this ownership.
+RUN mkdir -p /data && chown alfred:alfred /data
 
 COPY sdk/requirements.txt /tmp/sdk-requirements.txt
 COPY orchestrator/requirements.txt /tmp/orch-requirements.txt
