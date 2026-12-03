@@ -1,15 +1,15 @@
-"""Orchestrator entry point: runs two HTTP servers in one process.
+"""Orchestrator entry point: wires everything together and runs it in one process.
+
+Components started here:
 
 * **Public API** (``ALFRED_PUBLIC_PORT``, 8100): health, agent list, manual
-  task dispatch; later the status page and the voice service's endpoint.
-  Published to ``127.0.0.1`` only in dev. Every route except ``/health``
-  requires ``STATUS_PAGE_TOKEN``, and requests from agent subnets are refused
-  outright so an agent can never reach it.
+  task dispatch; later the status page and voice endpoint. Published to
+  ``127.0.0.1`` only in dev. Every route except ``/health`` needs
+  ``STATUS_PAGE_TOKEN``, and requests from agent subnets are refused outright.
 * **Gateway API** (``ALFRED_GATEWAY_PORT``, 8200): the LLM gateway, the only
-  thing agents may call. Authenticated with per-agent gateway tokens. The
-  model backend arrives in Phase 2; until then it answers 501.
-
-Discord, the scheduler and the real gateway are added in later phases.
+  thing agents may call, authenticated with per-agent gateway tokens.
+* **Discord bot**: owner-only DMs and slash commands (skipped if no token).
+* **Health loop**: reloads the agent registry when regenerated, polls health.
 """
 
 from __future__ import annotations
@@ -19,7 +19,9 @@ import contextlib
 import hmac
 import ipaddress
 import logging
-from typing import Any
+import os
+from pathlib import Path
+from typing import Any, Awaitable, Callable
 
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
@@ -30,7 +32,13 @@ from alfred_agent.logs import setup_logging
 from alfred_agent.protocol import TaskResponse
 
 from .agent_registry import AgentRegistry, DispatchError
-from .config import Settings
+from .audit import AuditLog
+from .config import Settings, load_owner, load_yaml
+from .costs import BudgetExceeded, UsageTracker
+from .db import Database
+from .llm_gateway import (AnthropicBackend, CompletionRequest, GatewayUnavailable, LLMGateway, RateLimited,
+                          TierNotAllowed)
+from .router import Alfred
 
 log = logging.getLogger("alfred")
 
@@ -44,6 +52,21 @@ def _bearer(authorization: str | None) -> str:
     return authorization[len("Bearer "):]
 
 
+class Notifier:
+    """Delivers owner alerts. Discord sets ``sender`` once connected; until then alerts are only logged."""
+
+    def __init__(self, audit: AuditLog) -> None:
+        self._audit = audit
+        self.sender: Callable[[str], Awaitable[None]] | None = None
+
+    async def __call__(self, text: str) -> None:
+        self._audit.record("alert", "alfred", text=text[:300])
+        if self.sender is not None:
+            await self.sender(text)
+        else:
+            log.warning("alert not delivered (Discord not connected)", extra={"alert": text[:300]})
+
+
 class ManualTask(BaseModel):
     """Body of ``POST /api/agents/{name}/task`` (owner/testing use)."""
 
@@ -52,7 +75,16 @@ class ManualTask(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
-def build_public_app(settings: Settings, registry: AgentRegistry) -> FastAPI:
+class AskBody(BaseModel):
+    """Body of ``POST /api/ask``: talk to Alfred without Discord (testing, voice later)."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=4000)
+    channel: str = Field(default="api", pattern=r"^[a-z_]{1,20}$")
+
+
+def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred | None = None,
+                     tracker: UsageTracker | None = None) -> FastAPI:
     """Build the owner-facing API. See module docstring for the security model."""
     app = FastAPI(title="alfred", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -88,11 +120,23 @@ def build_public_app(settings: Settings, registry: AgentRegistry) -> FastAPI:
             log.warning("manual dispatch failed", extra={"agent": name, "error": str(exc)})
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/ask", dependencies=[Depends(require_owner)])
+    async def ask(body: AskBody) -> dict[str, str]:
+        if alfred is None:
+            raise HTTPException(status_code=503, detail="not available")
+        return {"reply": await alfred.handle(body.text, channel=body.channel)}
+
+    @app.get("/api/cost", dependencies=[Depends(require_owner)])
+    async def cost() -> dict[str, Any]:
+        if tracker is None:
+            raise HTTPException(status_code=503, detail="not available")
+        return tracker.summary()
+
     return app
 
 
-def build_gateway_app(registry: AgentRegistry) -> FastAPI:
-    """Build the agent-facing LLM gateway API (model backend added in Phase 2)."""
+def build_gateway_app(registry: AgentRegistry, gateway: LLMGateway | None = None) -> FastAPI:
+    """Build the agent-facing LLM gateway API."""
     app = FastAPI(title="alfred-gateway", docs_url=None, redoc_url=None, openapi_url=None)
 
     def require_agent(authorization: str | None = Header(default=None)) -> str:
@@ -106,23 +150,46 @@ def build_gateway_app(registry: AgentRegistry) -> FastAPI:
         return {"status": "ok", "service": "alfred-gateway"}
 
     @app.post("/v1/complete")
-    async def complete(agent: str = Depends(require_agent)) -> JSONResponse:
-        log.info("model call refused: gateway backend not built yet", extra={"agent": agent})
-        return JSONResponse({"detail": "LLM gateway not enabled yet"}, status_code=501)
+    async def complete(body: CompletionRequest, agent: str = Depends(require_agent)) -> JSONResponse:
+        info = registry.agents.get(agent)
+        if gateway is None or not gateway.enabled or info is None:
+            return JSONResponse({"detail": "LLM gateway not available"}, status_code=503)
+        if info.paused:
+            return JSONResponse({"detail": "agent paused"}, status_code=403)
+        try:
+            tier = gateway.effective_tier(body.tier, info.model_tier)
+            res = await gateway.complete(agent, tier=tier, system=body.system,
+                                         messages=[m.model_dump() for m in body.messages],
+                                         max_tokens=body.max_tokens, cache_key=body.cache_key)
+        except TierNotAllowed:
+            return JSONResponse({"detail": "model calls not allowed for this agent"}, status_code=403)
+        except (BudgetExceeded, RateLimited) as exc:
+            return JSONResponse({"detail": f"refused: {type(exc).__name__}"}, status_code=429)
+        except GatewayUnavailable:
+            return JSONResponse({"detail": "model unavailable"}, status_code=503)
+        return JSONResponse(res.public())
 
     return app
 
 
-async def _health_loop(registry: AgentRegistry, runtime_mtime: list[float], settings: Settings) -> None:
+def _apply_paused(registry: AgentRegistry, db: Database) -> None:
+    """Restore each agent's paused flag from the database."""
+    for name, info in registry.agents.items():
+        info.paused = db.get(f"paused:{name}") == "1"
+
+
+async def _health_loop(registry: AgentRegistry, db: Database, settings: Settings) -> None:
     """Reload the registry when it changes and poll agent health forever."""
     reg_path = settings.runtime_dir / "registry.json"
+    mtime_seen = 0.0
     while True:
         with contextlib.suppress(FileNotFoundError):
             mtime = reg_path.stat().st_mtime
-            if mtime != runtime_mtime[0]:
+            if mtime != mtime_seen:
                 try:
                     registry.load()
-                    runtime_mtime[0] = mtime
+                    _apply_paused(registry, db)
+                    mtime_seen = mtime
                     log.info("registry loaded", extra={"agents": sorted(registry.agents)})
                 except (ValueError, KeyError, FileNotFoundError) as exc:
                     log.error("registry reload failed", extra={"error": str(exc)})
@@ -131,23 +198,57 @@ async def _health_loop(registry: AgentRegistry, runtime_mtime: list[float], sett
 
 
 async def serve() -> None:
-    """Start both servers and the background health loop."""
+    """Build every component and run them until stopped."""
     setup_logging("orchestrator")
     settings = Settings.from_env()
+    log.info("Alfred starting", extra={"profile": settings.profile, "backend": settings.llm_backend})
+
+    models = load_yaml(settings.config_dir / "models.yaml")
+    budget = load_yaml(settings.config_dir / "budget.yaml")
+    owner = load_owner(settings.config_dir)
+    persona_text = Path(os.environ.get("ALFRED_PERSONA_PATH", "/srv/skill.md")).read_text(encoding="utf-8")
+
+    db = Database(settings.data_dir / "alfred.db")
+    audit = AuditLog(db)
+    notifier = Notifier(audit)
+    tracker = UsageTracker(db, budget, models.get("prices_usd_per_mtok", {}),
+                           owner.get("timezone", settings.timezone), notifier)
+    backend = AnthropicBackend(settings.anthropic_api_key) if settings.anthropic_api_key else None
+    if backend is None:
+        log.warning("ANTHROPIC_API_KEY not set: model calls are disabled")
+    gateway = LLMGateway(backend, models, tracker, audit, notifier,
+                         rate_limit_per_minute=int(budget.get("rate_limit_per_minute", 10)))
     registry = AgentRegistry(settings.runtime_dir)
-    log.info("Alfred starting", extra={"profile": settings.profile})
+    alfred = Alfred(gateway, registry, db, audit, owner, persona_text, tier=models.get("router_tier", "small"))
 
     servers = [
-        uvicorn.Server(uvicorn.Config(build_public_app(settings, registry), host="0.0.0.0",
+        uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker), host="0.0.0.0",
                                       port=settings.public_port, log_config=None, server_header=False)),
-        uvicorn.Server(uvicorn.Config(build_gateway_app(registry), host="0.0.0.0",
+        uvicorn.Server(uvicorn.Config(build_gateway_app(registry, gateway), host="0.0.0.0",
                                       port=settings.gateway_port, log_config=None, server_header=False)),
     ]
-    health = asyncio.create_task(_health_loop(registry, [0.0], settings))
+    tasks = [asyncio.create_task(_health_loop(registry, db, settings))]
+    coros = [s.serve() for s in servers]
+
+    if settings.discord_token and settings.owner_discord_id:
+        from .discord_bot import AlfredBot  # imported lazily: tests needn't load discord
+
+        def set_paused(name: str, paused: bool) -> None:
+            db.put(f"paused:{name}", "1" if paused else "0")
+            registry.agents[name].paused = paused
+            audit.record("agent_paused" if paused else "agent_resumed", "owner", agent=name)
+
+        bot = AlfredBot(settings.owner_discord_id, alfred, registry, tracker, audit, set_paused)
+        notifier.sender = bot.notify
+        coros.append(bot.start(settings.discord_token))
+    else:
+        log.warning("Discord not configured (DISCORD_BOT_TOKEN / OWNER_DISCORD_ID): bot disabled")
+
     try:
-        await asyncio.gather(*(s.serve() for s in servers))
+        await asyncio.gather(*coros)
     finally:
-        health.cancel()
+        for t in tasks:
+            t.cancel()
 
 
 if __name__ == "__main__":

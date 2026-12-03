@@ -115,5 +115,7 @@ def test_public_api_refuses_agent_subnet(runtime: Path) -> None:
 def test_gateway_requires_agent_token(runtime: Path) -> None:
     client = TestClient(build_gateway_app(_registry(runtime, _agent_reply({}))))
     assert client.post("/v1/complete", json={}).status_code == 401
-    assert client.post("/v1/complete", headers={"Authorization": f"Bearer {STATUS_TOKEN}"}).status_code == 401
-    assert client.post("/v1/complete", headers={"Authorization": "Bearer gw-token-echo"}).status_code == 501
+    assert client.post("/v1/complete", json={}, headers={"Authorization": f"Bearer {STATUS_TOKEN}"}).status_code == 401
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    # No backend configured -> 503, never a crash.
+    assert client.post("/v1/complete", json=body, headers={"Authorization": "Bearer gw-token-echo"}).status_code == 503

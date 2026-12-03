@@ -14,8 +14,9 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 |---|---|---|
 | 0 | Repo skeleton, `.env.example`, `bootstrap.ps1`, hello-world orchestrator | ✅ done |
 | 1 | SDK, manifests, `new_agent.py`, `gen_compose.py`, registry, egress proxy, `echo` agent | ✅ done |
-| 2 | Discord bot, persona, LLM gateway (Claude Pro login), usage caps, audit log | next |
-| 3–11 | Reminders, weather, recipes, email, briefing, voice, status page, caretaker, hardening, Pi | planned |
+| 2 | Discord bot, persona, LLM gateway (Anthropic API key), usage caps, audit log | ✅ done |
+| 3 | Reminders + weather | next |
+| 4–11 | Recipes, email, briefing, voice, status page, caretaker, hardening, Pi | planned |
 
 ## Architecture
 
@@ -68,8 +69,9 @@ curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/ag
 
 ## Owner setup checklist
 
-- [ ] **Claude Pro login.** The gateway's `subscription` backend uses it. You sign in once on each machine (Phase 2).
-      Optional later: an Anthropic API key with a monthly spending limit, for the `api` backend.
+- [ ] **Anthropic API key** from [platform.claude.com](https://platform.claude.com/) in `ANTHROPIC_API_KEY`, with a
+      **monthly spending limit** set in the Console. (The Agent SDK docs don't allow claude.ai/Pro login for
+      third-party products, so Alfred uses an API key; see "Cost" below.)
 - [ ] **Discord.** In the Developer Portal, create an application and bot and copy the bot token into `DISCORD_BOT_TOKEN`.
       Enable the **Message Content intent** if needed. Invite the bot to a private server so DMs work. Copy **your**
       user ID (Developer Mode → right-click yourself → Copy User ID) into `OWNER_DISCORD_ID`.
@@ -83,6 +85,32 @@ curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/ag
 
 **Secrets:** `.env`, `agents/*/.env`, `config/owner.yaml` and everything in `data/` are git-ignored. Keep copies of
 your `.env` files in a password manager. Only `.env.example` files, which hold placeholders, are committed.
+
+## Talking to Alfred
+
+DM the bot on Discord. Only `OWNER_DISCORD_ID` gets answers; everyone else, and every server channel, is ignored.
+Slash commands (in the DM): `/status`, `/cost`, `/agents`, `/pause <agent>`, `/resume <agent>`, `/help`.
+`/weather`, `/reminders`, `/list` and `/brief` reply "coming soon" until their phases land.
+
+Without Discord, the local API works too:
+
+```powershell
+curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" -H "Content-Type: application/json" `
+     -d '{"text":"Good evening, Alfred"}' http://127.0.0.1:8100/api/ask
+```
+
+## Cost
+
+Model calls go through Alfred's LLM gateway, which is tuned to be cheap:
+
+* **Claude Haiku 5.5 for almost everything**, including Alfred's own routing and replies, with thinking off and low
+  effort (`config/models.yaml`). Sonnet 5.5 is used only by agents whose manifest asks for `model_tier: strong`.
+* **Prompt caching** on Alfred's fixed persona, tool list and recent turns. Follow-up messages cost roughly 5× less.
+* **Hard caps** in `config/budget.yaml`: $0.50/day and $5/month overall, plus per-agent daily call and token caps.
+  You get a Discord alert at 80% of any cap, and calls are refused at 100%.
+* Agents with a `cache_key` get repeated answers from a 15-minute gateway cache instead of a new model call.
+
+A typical exchange costs about $0.0001–0.0003. `/cost` shows usage per agent for today and this month.
 
 ## Adding an agent
 

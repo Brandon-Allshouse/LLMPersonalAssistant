@@ -1,19 +1,24 @@
-# Usage caps enforced by the LLM gateway (Phase 2).
-# The subscription backend shares limits with the owner's interactive Claude
-# use, so caps are expressed in calls and tokens; USD applies to the api backend.
+# Usage caps enforced by the LLM gateway. Days and months use the owner's timezone.
+# A Discord text alert is sent at `alert_at_fraction` of any cap; calls are
+# refused once a cap is reached. Keep the Console spending limit as the backstop.
 
-alert_at_fraction: 0.8      # Discord text alert at 80% of any cap
-refuse_at_fraction: 1.0     # calls refused at 100%
+alert_at_fraction: 0.8
 
 global:
-  daily_calls: 200
-  daily_tokens: 400000
-  daily_usd: 1.00
-  monthly_usd: 15.00
+  daily_usd: 0.50
+  monthly_usd: 5.00
+  daily_calls: 300
 
-# Per-agent overrides. Agents not listed use `default_agent`.
+# Per-caller caps. "alfred" is the orchestrator's own routing/reply calls.
+# Agents not listed use `default_agent`.
 default_agent:
   daily_calls: 30
   daily_tokens: 60000
 
-agents: {}
+agents:
+  alfred:
+    daily_calls: 200
+    daily_tokens: 400000
+
+# Per-minute rate limit for each agent's gateway calls.
+rate_limit_per_minute: 10

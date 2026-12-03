@@ -1,21 +1,33 @@
 # Model tiers used by the LLM gateway. Agents ask for a tier, never a model ID.
-# Verify these IDs against the backend in use before Phase 2 sign-off.
+# Tuned for cost: Haiku with thinking off and low effort handles almost
+# everything, including Alfred's own routing. Sonnet is used only by agents whose
+# manifest says model_tier: strong, or by escalation.
 
 tiers:
   small:
     model: claude-haiku-5-5
     max_tokens: 1024
+    effort: low                  # low | medium | high
+    thinking: disabled           # Haiku 5.5 accepts "disabled" at effort high or below
   strong:
     model: claude-sonnet-5-5
     max_tokens: 2048
+    effort: low
+    thinking: between_tools      # Sonnet 5.5 rejects "disabled"; this is its thinking-off mode
 
-# Only used with LLM_BACKEND=api (USD per million tokens). Fill in from the
-# current pricing page; the subscription backend tracks calls/tokens only.
+# Which tier Alfred uses to understand the owner and write replies.
+router_tier: small
+
+# USD per million tokens (Anthropic first-party rates). cache_write is the
+# 5-minute-TTL write price (1.25x input); cache_read is what cached input costs.
 prices_usd_per_mtok:
-  claude-haiku-5-5:  { input: 0.0, output: 0.0 }
-  claude-sonnet-5-5: { input: 0.0, output: 0.0 }
+  claude-haiku-5-5:  { input: 0.10, output: 0.50,  cache_write: 0.125, cache_read: 0.01 }
+  claude-sonnet-5-5: { input: 2.00, output: 10.00, cache_write: 2.50,  cache_read: 0.10 }
 
 escalation:
   # If an agent's manifest allows it and confidence < threshold, rerun once on "strong".
   confidence_threshold: 0.6
   max_retries: 1
+
+# Gateway-side answer cache for agents that send a cache_key (e.g. weather).
+response_cache_ttl_s: 900

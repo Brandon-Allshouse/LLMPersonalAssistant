@@ -28,3 +28,7 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+#Claude
+CLAUDE.md 
+PI_AGENT_SYSTEM_SPEC.md

@@ -1,2 +1,4 @@
 # Orchestrator dependencies (on top of sdk/requirements.txt). Pinned.
-# discord.py, claude-agent-sdk, jinja2 and APScheduler arrive with Phase 2.
+anthropic==2.17.0
+discord.py==2.7.1
+tzdata==2026.6
