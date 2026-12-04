@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "briefing result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["speakable", "text", "plan", "headlines", "events"],
+  "properties": {
+    "speakable": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "text": {"type": "string", "minLength": 1, "maxLength": 6000},
+    "plan": {
+      "type": "array", "maxItems": 12,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["time", "item"],
+        "properties": {"time": {"type": "string", "maxLength": 20}, "item": {"type": "string", "maxLength": 200}}
+      }
+    },
+    "headlines": {
+      "type": "array", "maxItems": 10,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["title", "link", "source"],
+        "properties": {"title": {"type": "string", "maxLength": 300}, "link": {"type": "string", "maxLength": 500},
+                       "source": {"type": "string", "maxLength": 100}}
+      }
+    },
+    "events": {
+      "type": "array", "maxItems": 30,
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["start", "end", "title", "all_day"],
+        "properties": {"start": {"type": "string", "maxLength": 10}, "end": {"type": "string", "maxLength": 10},
+                       "title": {"type": "string", "maxLength": 200}, "all_day": {"type": "boolean"},
+                       "location": {"type": "string", "maxLength": 200}}
+      }
+    },
+    "notes": {"type": "array", "maxItems": 5, "items": {"type": "string", "maxLength": 200}}
+  }
+}

@@ -22,6 +22,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
@@ -32,6 +33,7 @@ from alfred_agent.protocol import TaskContext, TaskResponse
 from .actions import ActionError
 from .agent_registry import AgentRegistry, DispatchError
 from .approvals import Approvals
+from .briefing import BriefingError
 from .audit import AuditLog
 from .costs import BudgetExceeded
 from .db import Database
@@ -73,6 +75,15 @@ _EMAIL_TOOLS = [
                     "Use for 'any important email?'. To look for brand-new mail, use the email agent's check task.",
      "input_schema": {"type": "object", "properties": {"hours": {"type": "integer", "description": "Default 24."}}}},
 ]
+_BRIEFING_TOOLS = [
+    {"name": "daily_briefing",
+     "description": "The owner's full daily briefing (weather, schedule, reminders, email, packages, bills, headlines, "
+                    "plan). Use for 'what does my day look like?' and similar. Shown to the owner automatically.",
+     "input_schema": {"type": "object", "properties": {}}},
+]
+# "Good morning", "Morning, Alfred", "Brief me", "briefing please": answered without a router model call.
+BRIEFING_TRIGGER = re.compile(r"^\s*(good\s+morning|morning|brief\s+me|(my\s+|daily\s+|the\s+)?briefing)"
+                              r"(\s*,?\s*alfred)?(\s+please)?\s*[.!?]*\s*$", re.I)
 _SHOPPING_TOOLS = [
     {"name": "shopping_list_add", "description": "Add items to the shopping list. Same item + unit merges.",
      "input_schema": {"type": "object", "required": ["items"], "properties": {"items": {"type": "array", "items": {
@@ -101,6 +112,7 @@ class Card:
 
     kind ``recipe``: ``ref`` is a saved recipe id (add-to-list buttons).
     kind ``approval``: ``ref`` is an approval id (✅/❌ buttons).
+    kind ``briefing``: the briefing text (no buttons).
     """
 
     kind: str
@@ -114,6 +126,7 @@ class Reply:
 
     text: str
     cards: list[Card] = field(default_factory=list)
+    speakable: str = ""  # what to say aloud, when the reply is spoken (Phase 7)
 
 
 class Alfred:
@@ -142,6 +155,7 @@ class Alfred:
                  inbox: InboxStore | None = None, notify: Callable[[str], Awaitable[None]] | None = None) -> None:
         self.inbox = inbox
         self._notify = notify
+        self.briefing: Any = None  # set by main once built (it needs this object)
         self._gateway = gateway
         self._registry = registry
         self._db = db
@@ -178,6 +192,8 @@ class Alfred:
             out += _SHOPPING_TOOLS
         if self.inbox is not None:
             out += _EMAIL_TOOLS
+        if self.briefing is not None:
+            out += _BRIEFING_TOOLS
         return out
 
     def tools(self) -> list[dict[str, Any]]:
@@ -205,7 +221,8 @@ class Alfred:
     # --------------------------------------------------------------- context
     def owner_facts(self) -> dict[str, Any]:
         """Every owner fact an agent might be allowed to see."""
-        facts = {k: self.owner[k] for k in ("address_as", "timezone", "location", "units") if k in self.owner}
+        facts = {k: self.owner[k] for k in ("owner_name", "address_as", "timezone", "location", "units", "rss_feeds")
+                 if k in self.owner}
         static_food = list(self.owner.get("food_preferences") or [])
         facts["food_preferences"] = self.prefs.food(static_food) if self.prefs else static_food
         facts["default_servings"] = (self.owner.get("recipes") or {}).get("default_servings", 2)
@@ -359,8 +376,30 @@ class Alfred:
                                              "happened yet."}
         return json.dumps(body, ensure_ascii=False), False
 
+    # -------------------------------------------------------------- briefing
+    def _greeting(self) -> str:
+        hour = dt.datetime.now(self._tz).hour
+        part = "morning" if hour < 12 else "afternoon" if hour < 18 else "evening"
+        return f"Good {part}, {self.address}."
+
+    async def briefing_reply(self) -> Reply:
+        """The briefing as a reply: a short greeting, the full text as a card, and the spoken version."""
+        if self.briefing is None:
+            return Reply(f"The briefing isn't available yet, {self.address}.")
+        try:
+            r = await self.briefing.run()
+        except BriefingError:
+            log.exception("briefing failed")
+            return Reply(f"I couldn't assemble the briefing just now, {self.address}. My apologies.")
+        return Reply(f"{self._greeting()} Your briefing:", [Card("briefing", 0, r["text"])], speakable=r["speakable"])
+
     async def _run_tool(self, name: str, args: dict[str, Any], cards: list[Card]) -> tuple[str, bool]:
         """Dispatch one tool call; return (tool_result text, is_error)."""
+        if name == "daily_briefing" and self.briefing is not None:
+            b = await self.briefing_reply()
+            cards.extend(b.cards)
+            return json.dumps({"shown_to_owner": bool(b.cards), "instruction": "The briefing is displayed below "
+                               "your reply. Do not repeat it; reply in one short sentence."}), not b.cards
         if name in {t["name"] for t in self._builtin_tools()}:
             return self._builtin(name, args)
         if not name.startswith(TOOL_PREFIX):
@@ -393,6 +432,11 @@ class Alfred:
         text = text.strip()[:MAX_INPUT_CHARS]
         if not text:
             return Reply(f"Yes, {self.address}?")
+        if self.briefing is not None and BRIEFING_TRIGGER.match(text):
+            # Simple command: skip the router model entirely.
+            reply = await self.briefing_reply()
+            self._audit.record("command", "owner", command="briefing", via=channel)
+            return reply
         now = dt.datetime.now(self._tz).strftime("%A %d %B %Y, %H:%M %Z")
         # Stored in history exactly as sent, so the next turn's prefix matches the cache.
         stamped = f"[{now} · via {channel}]\n{text}"

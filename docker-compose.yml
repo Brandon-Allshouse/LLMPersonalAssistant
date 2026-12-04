@@ -35,6 +35,9 @@ services:
     pids_limit: 128
     networks:
       net_alfred: {}
+      net_briefing:
+        aliases:
+        - alfred
       net_echo:
         aliases:
         - alfred
@@ -76,9 +79,49 @@ services:
     pids_limit: 64
     networks:
       net_egress: {}
+      net_briefing: {}
       net_echo: {}
       net_email: {}
       net_weather: {}
+  agent-briefing:
+    build:
+      context: .
+      dockerfile: agents/briefing/Dockerfile
+      args:
+        AGENT: briefing
+    image: alfred/agent-briefing:latest
+    user: 10001:10001
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    mem_limit: 192m
+    pids_limit: 64
+    env_file:
+    - path: agents/briefing/.env
+      required: false
+    - path: data/runtime/agents/briefing.env
+      required: true
+    environment:
+      AGENT_NAME: briefing
+      ALFRED_GATEWAY_URL: http://alfred:8200
+      HTTPS_PROXY: http://egress-proxy:3128
+      HTTP_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      NO_PROXY: alfred,localhost,127.0.0.1
+      no_proxy: alfred,localhost,127.0.0.1
+    networks:
+      net_briefing: {}
+    logging: &id001
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    restart: unless-stopped
   agent-echo:
     build:
       context: .
@@ -112,11 +155,7 @@ services:
       no_proxy: alfred,localhost,127.0.0.1
     networks:
       net_echo: {}
-    logging: &id001
-      driver: json-file
-      options:
-        max-size: 10m
-        max-file: '3'
+    logging: *id001
     restart: unless-stopped
   agent-email:
     build:
@@ -251,6 +290,13 @@ volumes:
 networks:
   net_alfred: {}
   net_egress: {}
+  net_briefing:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.231.6.0/24
+    labels:
+      alfred.agent: briefing
   net_echo:
     internal: true
     ipam:

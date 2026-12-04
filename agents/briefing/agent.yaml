@@ -1,0 +1,31 @@
+# Manifest for the briefing agent. The ONLY source of truth for its permissions.
+# Alfred gathers weather, reminders, email, packages, bills, health and cost
+# from the other agents and passes them in context.upstream; this agent only
+# adds headlines (RSS) and today's calendar (secret ICS URL), then writes the
+# spoken summary and a suggested plan with ONE small-model call.
+#
+# Egress = the feed and calendar hosts it may read. To use a feed from another
+# site, add its exact hostname here and run `python tools/gen_compose.py`.
+
+name: briefing
+description: "The owner's daily rundown: weather, schedule, reminders, important email, packages, bills, headlines and a suggested plan. Alfred runs it for 'good morning', 'brief me' or /brief."
+version: 1
+model_tier: small
+escalation_allowed: false
+task_types: [brief]
+tools: [fetch_headlines, fetch_calendar]
+egress:
+  - feeds.npr.org
+  - feeds.bbci.co.uk
+  - calendar.google.com
+secrets: [CALENDAR_ICS_URL]
+proposed_actions: []
+schedule: []                 # the optional morning text is scheduled by Alfred from owner.yaml
+budget_usd_per_day: 0.05
+mem_limit: 192m
+output_schema: schema.json
+# Owner facts Alfred may share with this agent (least privilege).
+owner_context: [address_as, timezone, rss_feeds]
+payload_schema:
+  type: object
+  properties: {}

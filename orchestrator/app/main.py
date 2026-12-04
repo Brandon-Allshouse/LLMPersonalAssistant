@@ -33,6 +33,7 @@ from alfred_agent.protocol import TaskResponse
 
 from .agent_registry import AgentRegistry, DispatchError
 from .audit import AuditLog
+from .briefing import Briefing
 from .config import Settings, load_owner, load_yaml
 from .costs import BudgetExceeded, UsageTracker
 from .db import Database
@@ -195,6 +196,20 @@ def build_gateway_app(registry: AgentRegistry, gateway: LLMGateway | None = None
     return app
 
 
+def briefing_job(owner: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """The optional scheduled text briefing from owner.yaml (off by default)."""
+    cfg = owner.get("briefing") or {}
+    if not cfg.get("scheduled_text_enabled"):
+        return []
+    try:
+        hh, mm = (int(x) for x in str(cfg.get("scheduled_time", "07:30")).split(":"))
+        assert 0 <= hh < 24 and 0 <= mm < 60
+    except (ValueError, AssertionError):
+        log.error("briefing.scheduled_time must be HH:MM")
+        return []
+    return [("alfred", {"cron": f"{mm} {hh} * * *", "task_type": "briefing"})]
+
+
 def _apply_paused(registry: AgentRegistry, db: Database) -> None:
     """Restore each agent's paused flag from the database."""
     for name, info in registry.agents.items():
@@ -250,9 +265,20 @@ async def serve() -> None:
                     reminders=reminders, prefs=prefs, shopping=shopping, approvals=approvals,
                     inbox=InboxStore(db), notify=notifier)
 
+    alfred.briefing = Briefing(alfred, registry, tracker, audit)
+
     def scheduled_jobs() -> list[tuple[str, dict[str, Any]]]:
-        return [(name, entry) for name, info in registry.agents.items() if not info.paused
+        jobs = [(name, entry) for name, info in registry.agents.items() if not info.paused
                 for entry in info.schedule]
+        return jobs + briefing_job(owner)
+
+    async def run_job(agent: str, task_type: str, payload: dict[str, Any]) -> None:
+        if agent == "alfred" and task_type == "briefing":
+            # Optional scheduled briefing: a Discord TEXT only, never audio (spec section 3).
+            reply = await alfred.briefing_reply()
+            await notifier("\n\n".join([reply.text, *(c.text for c in reply.cards)]))
+        else:
+            await alfred.run_scheduled(agent, task_type, payload)
 
     servers = [
         uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker, reminders), host="0.0.0.0",
@@ -277,7 +303,7 @@ async def serve() -> None:
         coros.append(bot.start(settings.discord_token))
         # Reminders go out only as Discord text; with no Discord they wait (stay pending).
         tasks.append(asyncio.create_task(Scheduler(
-            reminders, bot.deliver_reminder, audit, jobs=scheduled_jobs, run_job=alfred.run_scheduled,
+            reminders, bot.deliver_reminder, audit, jobs=scheduled_jobs, run_job=run_job,
             tz=owner.get("timezone", settings.timezone)).run()))
     else:
         log.warning("Discord not configured (DISCORD_BOT_TOKEN / OWNER_DISCORD_ID): bot disabled")

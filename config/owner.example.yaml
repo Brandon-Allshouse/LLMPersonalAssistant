@@ -19,7 +19,10 @@ recipes:
 
 food_preferences: []           # e.g. ["no mushrooms"]; memory adds more at runtime
 
-rss_feeds: []                  # Briefing headlines, e.g. ["https://feeds.npr.org/1001/rss.xml"]
+# Briefing headlines (https only; each host must be in agents/briefing/agent.yaml egress).
+rss_feeds:
+  - https://feeds.npr.org/1001/rss.xml           # NPR top stories
+  - https://feeds.bbci.co.uk/news/world/rss.xml  # BBC World
 
 briefing:
   scheduled_text_enabled: false   # text-only Discord briefing; never audio

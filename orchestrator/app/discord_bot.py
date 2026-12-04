@@ -35,9 +35,7 @@ log = logging.getLogger("alfred.discord")
 DISCORD_LIMIT = 2000
 
 # Commands that arrive with later phases; they answer politely until then.
-COMING_LATER = {
-    "brief": ("Your daily briefing", "Phase 6"),
-}
+COMING_LATER: dict[str, tuple[str, str]] = {}
 
 # Reminder buttons. custom_id = "rem:<id>:<action>"; handled in on_interaction so
 # they keep working after a restart (no in-memory View needed).
@@ -161,8 +159,8 @@ HELP_TEXT = (
     "`/status` health and spending · `/cost` usage per agent · `/agents` installed agents\n"
     "`/weather` now and today · `/reminders` upcoming reminders · `/list` shopping list\n"
     "`/pause <agent>` · `/resume <agent>` · `/help`\n"
-    "Ask for a recipe (\"I want to eat chicken parm\") and use its buttons to fill the list.\n"
-    "Coming with later phases: `/brief`."
+    "`/brief` or \"Good morning, Alfred\": your daily briefing\n"
+    "Ask for a recipe (\"I want to eat chicken parm\") and use its buttons to fill the list."
 )
 
 
@@ -381,6 +379,17 @@ class AlfredBot(discord.Client):
                 log.exception("weather command failed")
                 text = f"The weather service isn't answering just now, {self.alfred.address}."
             await interaction.followup.send(text)
+
+        @command("brief", "Your daily briefing")
+        async def brief_cmd(interaction: discord.Interaction) -> None:
+            if not await guard(interaction, "brief"):
+                return
+            await interaction.response.defer(thinking=True)
+            reply = await self.alfred.briefing_reply()
+            chunks = split_message("\n\n".join([reply.text, *(c.text for c in reply.cards)]))
+            await interaction.followup.send(chunks[0])
+            for chunk in chunks[1:]:
+                await interaction.followup.send(chunk)
 
         @command("list", "The shopping list, by store section")
         async def list_cmd(interaction: discord.Interaction) -> None:

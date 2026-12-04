@@ -27,7 +27,7 @@ mem_limit: 128m
 # JSON Schema the `result` of every ok response must satisfy.
 output_schema: schema.json
 # Owner facts Alfred may share with this agent (least privilege). Options: address_as,
-# timezone, location, units, food_preferences, default_servings.
+# timezone, location, units, food_preferences, default_servings, rss_feeds, owner_name.
 owner_context: [address_as, timezone]
 # Optional: JSON Schema for the task payload. Alfred's router shows it to the
 # model, so name every field the agent reads and describe it.

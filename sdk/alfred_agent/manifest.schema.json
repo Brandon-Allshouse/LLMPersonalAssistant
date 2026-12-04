@@ -144,7 +144,9 @@
           "location",
           "units",
           "food_preferences",
-          "default_servings"
+          "default_servings",
+          "rss_feeds",
+          "owner_name"
         ]
       },
       "description": "Owner facts Alfred may share with this agent (least privilege). Default: address_as, timezone."

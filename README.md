@@ -18,8 +18,9 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 3 | Reminders (snooze buttons, recurring) + weather (Open-Meteo, no model) | ✅ done |
 | 4 | Recipes + shopping list, food preferences, approval buttons | ✅ done |
 | 5 | Email (read-only): triage, packages, bills, urgent alerts | ✅ done |
-| 6 | Briefing | next |
-| 7–11 | Voice, status page, caretaker, hardening, Pi | planned |
+| 6 | Briefing: weather, schedule, email, packages, bills, headlines, plan | ✅ done |
+| 7 | Voice on the laptop (wake word, speech-to-text, Piper) | next |
+| 8–11 | Status page + caretaker, hardening, Pi | planned |
 
 ## Architecture
 
@@ -92,8 +93,17 @@ your `.env` files in a password manager. Only `.env.example` files, which hold p
 ## Talking to Alfred
 
 DM the bot on Discord. Only `OWNER_DISCORD_ID` gets answers; everyone else, and every server channel, is ignored.
-Slash commands (in the DM): `/status`, `/cost`, `/agents`, `/weather`, `/reminders`, `/list`, `/pause <agent>`,
-`/resume <agent>`, `/help`. `/brief` replies "coming soon" until Phase 6.
+Slash commands (in the DM): `/brief`, `/status`, `/cost`, `/agents`, `/weather`, `/reminders`, `/list`,
+`/pause <agent>`, `/resume <agent>`, `/help`.
+
+* **Briefing:** "Good morning, Alfred", "brief me" or `/brief` gives the weather, today's calendar and reminders,
+  urgent email, emails needing a reply, packages, bills, headlines with links, and a **suggested** plan (never
+  written to a calendar). Alfred gathers everything in code, including a fresh email check, and one small model call
+  writes the spoken summary and plan. Optional extras:
+  * **Calendar:** put your Google Calendar's *secret iCal address* in `agents/briefing/.env` (`CALENDAR_ICS_URL`).
+  * **Headlines:** `rss_feeds` in `owner.yaml` (each host must be in `agents/briefing/agent.yaml` egress).
+  * **Morning text:** set `briefing.scheduled_text_enabled: true` in `owner.yaml` for a briefing text each morning.
+    It's off by default and never audio.
 
 * **Reminders:** "remind me to stretch in 2 minutes", "remind me to call Mom every Sunday at 5pm",
   "what reminders do I have?", "cancel the rent reminder". Due reminders arrive as a Discord text with
@@ -144,6 +154,8 @@ Model calls go through Alfred's LLM gateway, which is tuned to be cheap:
   sentences, which keeps output tokens low.
 * **Email triage is batched:** no new mail means no model call. Bulk mail with no shipping/billing words is ignored
   in code, and everything else goes in **one** Haiku call per check.
+* **Briefings:** "Good morning" skips the router model; the text sections are assembled in code and only the spoken
+  summary and plan are written by Haiku.
 * **Plain code before models:** the weather agent never calls a model, and "in N minutes/hours" reminders are
   parsed by rules. Only harder phrasings ("every Sunday at 5") use one small structured-output call.
 

@@ -94,6 +94,10 @@ class UsageTracker:
             " FROM usage WHERE day = ? AND caller = ?", (day, caller))[0]
         return {"calls": row["calls"], "tokens": row["tokens"], "usd": row["usd"]}
 
+    def day_total(self, day: str) -> float:
+        """Total USD for one day (``YYYY-MM-DD``, owner's timezone)."""
+        return float(self._db.query("SELECT COALESCE(SUM(usd), 0) AS usd FROM usage WHERE day = ?", (day,))[0]["usd"])
+
     def global_totals(self) -> dict[str, float]:
         """All callers: calls and USD today, USD this month."""
         day, month = self._periods()
