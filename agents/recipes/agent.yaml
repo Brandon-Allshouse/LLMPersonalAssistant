@@ -1,16 +1,17 @@
 # Manifest for the recipes agent. The ONLY source of truth for its permissions.
-# Writes recipes with the small model (no internet in v1). Alfred formats the
+# Finds the best-rated published recipe on Spoonacular (score weighted by likes),
+# else writes one with the small model. Alfred formats the
 # recipe card and owns the shopping list; this agent only returns data.
 
 name: recipes               # agent id; must match the folder name
-description: "Writes a complete recipe for a dish ('I want to eat chicken parm', 'a recipe for chili for 4'), with every ingredient grouped by store section, or suggests dishes from ingredients on hand ('what can I make with chicken and rice?'). Respects the owner's food preferences."
-version: 1                  # bump when behaviour changes
+description: "Finds the best-rated published recipe (or writes one) for a dish ('I want to eat chicken parm', 'a recipe for chili for 4'), with every ingredient grouped by store section, or suggests dishes from ingredients on hand ('what can I make with chicken and rice?'). Respects the owner's food preferences."
+version: 2                  # bump when behaviour changes
 model_tier: small           # none | small | strong (cheapest that works)
 escalation_allowed: false   # rerun once on strong when confidence < 0.6
 task_types: [recipe, ideas] # anything else gets out_of_scope
 tools: []                   # only these can be registered (SDK allowlist)
-egress: []                  # exact hosts via the egress proxy; [] = no internet
-secrets: []                 # env var names read from this agent's own .env
+egress: [api.spoonacular.com] # exact hosts via the egress proxy; [] = no internet
+secrets: [SPOONACULAR_API_KEY] # env var names read from this agent's own .env (optional: unset = written recipes)
 proposed_actions: []        # actions it may PROPOSE; Alfred runs them only after owner approval
 schedule: []                # cron entries Alfred triggers; agents never self-schedule
 budget_usd_per_day: 0.05    # gateway refuses model calls past this

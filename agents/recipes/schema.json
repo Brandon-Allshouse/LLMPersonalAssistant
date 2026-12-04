@@ -33,7 +33,22 @@
         },
         "steps": {"type": "array", "minItems": 1, "maxItems": 30, "items": {"type": "string", "maxLength": 500}},
         "substitutions": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 200}},
-        "preference_conflicts": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 80}}
+        "preference_conflicts": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 80}},
+        "rating": {
+          "type": "object", "additionalProperties": false, "required": ["score", "likes"],
+          "properties": {
+            "score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "likes": {"type": "integer", "minimum": 0, "maximum": 10000000}
+          }
+        },
+        "source": {
+          "type": "object", "additionalProperties": false, "required": ["name"],
+          "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 80},
+            "url": {"type": "string", "maxLength": 300, "pattern": "^https?://[^\\s()<>\\[\\]]+$"},
+            "via_url": {"type": "string", "maxLength": 300, "pattern": "^https?://[^\\s()<>\\[\\]]+$"}
+          }
+        }
       }
     },
     "ideas": {

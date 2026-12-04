@@ -155,6 +155,7 @@ services:
       net_briefing: {}
       net_echo: {}
       net_email: {}
+      net_recipes: {}
       net_weather: {}
   agent-briefing:
     build:
@@ -319,6 +320,12 @@ services:
     environment:
       AGENT_NAME: recipes
       ALFRED_GATEWAY_URL: http://alfred:8200
+      HTTPS_PROXY: http://egress-proxy:3128
+      HTTP_PROXY: http://egress-proxy:3128
+      https_proxy: http://egress-proxy:3128
+      http_proxy: http://egress-proxy:3128
+      NO_PROXY: alfred,localhost,127.0.0.1
+      no_proxy: alfred,localhost,127.0.0.1
     networks:
       net_recipes: {}
     logging: *id001

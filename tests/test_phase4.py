@@ -244,3 +244,17 @@ def test_parse_button(cid, expected) -> None:
 def test_fmt_qty(q, unit, expected) -> None:
     from app.shopping import fmt_qty
     assert fmt_qty(q, unit) == expected
+
+
+def test_render_recipe_credits_published_source() -> None:
+    """A published recipe shows score, likes and source links; untrusted text can't format the card."""
+    found = dict(RECIPE, rating={"score": 92, "likes": 3100},
+                 source={"name": "Blog *of* [doom](https://evil.example)", "url": "https://blog.example/parm",
+                         "via_url": "https://spoonacular.com/parm-7"})
+    text = render_recipe(found)
+    assert "⭐ 92/100 from 3,100 likes" in text
+    assert "(<https://blog.example/parm>)" in text and "via [spoonacular](<https://spoonacular.com/parm-7>)" in text
+    assert "\\*of\\*" in text and "\\[doom\\]" in text, "source name is escaped"
+    bad = dict(found, source={"name": "X", "url": "javascript:alert(1)"})
+    assert "javascript" not in render_recipe(bad)
+    assert "⭐" not in render_recipe(RECIPE), "a written recipe has no credit line"

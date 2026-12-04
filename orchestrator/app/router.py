@@ -370,7 +370,10 @@ class Alfred:
                               "ingredients": len(recipe["ingredients"]),
                               "pantry_staples": sum(1 for i in recipe["ingredients"] if i.get("pantry_staple")),
                               "substitutions": recipe.get("substitutions", []),
-                              "preference_conflicts": recipe.get("preference_conflicts", [])}
+                              "preference_conflicts": recipe.get("preference_conflicts", []),
+                              # Published (found) vs written by the model, so the reply can say which.
+                              "published_by": (recipe.get("source") or {}).get("name"),
+                              "rating": recipe.get("rating")}
             body["alfred"] = {"shown_to_owner": True,
                               "instruction": "The full recipe card with add-to-list buttons is displayed below "
                                              "your reply. Do not repeat it; reply in one or two sentences."}

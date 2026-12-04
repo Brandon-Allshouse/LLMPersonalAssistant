@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 from .db import Database
+from .inbox import plain
 
 SECTIONS = ["produce", "meat_seafood", "dairy_eggs", "bakery", "pantry", "spices", "frozen", "other"]
 SECTION_LABELS = {"produce": "🥬 Produce", "meat_seafood": "🥩 Meat & seafood", "dairy_eggs": "🧀 Dairy & eggs",
@@ -244,4 +245,29 @@ def render_recipe(recipe: dict[str, Any]) -> str:
         extra += "\n\n**Swaps for your preferences:** " + "; ".join(recipe["substitutions"])
     if recipe.get("preference_conflicts"):
         extra += "\n\n⚠️ **Check these against your preferences:** " + ", ".join(recipe["preference_conflicts"])
-    return f"{head}\n\n### Ingredients\n{ing}\n\n### Method\n{steps}{extra}"
+    return f"{head}{_credit(recipe)}\n\n### Ingredients\n{ing}\n\n### Method\n{steps}{extra}"
+
+
+_LINK = re.compile(r"^https?://[^\s()<>\[\]]{1,300}$")
+
+
+def _credit(recipe: dict[str, Any]) -> str:
+    """The rating and source line for a published recipe ("" for one Alfred wrote).
+
+    The source name comes from a third-party site, so it is escaped with
+    :func:`app.inbox.plain`; links are used only if they are plain http(s) URLs
+    (already enforced by the recipes agent's output schema) and are wrapped in
+    ``<>`` so Discord shows no preview. The "via spoonacular" link is the
+    attribution Spoonacular's free plan requires.
+    """
+    src, rating = recipe.get("source") or {}, recipe.get("rating")
+    if not src:
+        return ""
+    name = plain(src.get("name"), 80) or "the web"
+    url = src.get("url") if _LINK.match(str(src.get("url") or "")) else None
+    via = src.get("via_url") if _LINK.match(str(src.get("via_url") or "")) else None
+    line = f"\n⭐ {rating['score']}/100 from {rating['likes']:,} likes · " if rating else "\n"
+    line += f"[{name}](<{url}>)" if url else name
+    if via:
+        line += f" · via [spoonacular](<{via}>)"
+    return line

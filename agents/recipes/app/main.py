@@ -1,26 +1,33 @@
-"""recipes agent: writes recipes and suggests dishes, with the small model.
+"""recipes agent: finds well-rated published recipes, or writes one, and suggests dishes.
 
-* ``recipe``: one structured-output call returning title, servings, times,
-  every ingredient (quantity, unit, store section, pantry-staple flag) and
-  steps. Food preferences are passed in and then **checked in code**; if a
-  forbidden ingredient slipped in, the agent retries once with the conflict
-  named, and reports any that remain.
-* ``ideas``: up to three dishes from ingredients on hand.
+* ``recipe``: first the best-rated published recipe from Spoonacular that fits
+  the owner's food preferences (ranked by score *and* number of likes, see
+  :mod:`app.source`), scaled to the servings asked; no model call is needed.
+  If no key is configured, the API fails or nothing fits, the small model
+  writes one instead: one structured-output call returning title, servings,
+  times, every ingredient (quantity, unit, store section, pantry-staple flag)
+  and steps. Food preferences are **checked in code** either way; a written
+  recipe that slips gets one corrective retry, and any conflict that remains
+  is reported.
+* ``ideas``: up to three dishes from ingredients on hand (small model).
 
 Alfred owns the shopping list and formats the recipe card; this agent only
-returns data and has no internet access.
+returns data. Its only internet access is api.spoonacular.com, via the egress proxy.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from alfred_agent import Agent, GatewayError, TaskRequest, TaskResult, TaskStatus, setup_logging
 
 from .prefs import banned_terms, conflicts
+from .source import SourceUnavailable, best_recipe
 
 setup_logging("agent-recipes")
+log = logging.getLogger("agent-recipes")
 agent = Agent.from_env()
 
 SECTIONS = ["produce", "meat_seafood", "dairy_eggs", "bakery", "pantry", "spices", "frozen", "other"]
@@ -86,7 +93,7 @@ def _clean_recipe(r: dict[str, Any], servings: int) -> dict[str, Any]:
 
 @agent.task("recipe")
 async def recipe(req: TaskRequest) -> TaskResult:
-    """Write a full recipe for ``payload.dish``, honouring food preferences."""
+    """A full recipe for ``payload.dish``: the best-rated published one, else a written one."""
     dish = str(req.payload.get("dish") or req.payload.get("text") or "").strip()[:200]
     if not dish:
         return TaskResult(status=TaskStatus.NEEDS_CLARIFICATION, result={"question": "Which dish would you like?"},
@@ -99,6 +106,20 @@ async def recipe(req: TaskRequest) -> TaskResult:
     servings = max(1, min(servings, 20))
     prefs = [str(p)[:100] for p in (owner.get("food_preferences") or [])][:20]
     terms = banned_terms(prefs)
+
+    try:
+        found = await best_recipe(dish, servings, terms)
+    except (SourceUnavailable, ValueError, TypeError, KeyError) as exc:
+        # Any trouble with the published-recipe search just means a written recipe instead.
+        log.warning("recipe search unavailable, writing one instead",
+                    extra={"reason": str(exc) if isinstance(exc, SourceUnavailable) else type(exc).__name__})
+        found = None
+    if found is not None:
+        rating, staples = found["rating"], sum(1 for i in found["ingredients"] if i["pantry_staple"])
+        speak = (f"{found['title']} from {found['source']['name']}, scoring {rating['score']} out of 100 "
+                 f"with {rating['likes']:,} likes, for {found['servings']}: {len(found['ingredients'])} "
+                 f"ingredients, {staples} of them pantry staples.")
+        return TaskResult(result={"kind": "recipe", "recipe": found}, speakable=speak, confidence=0.9)
 
     prompt = (f"Dish: {dish}\nServings: {servings}\n"
               f"Food preferences (absolute): {'; '.join(prefs) if prefs else 'none'}")

@@ -95,6 +95,9 @@ curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/ag
       user ID (Developer Mode → right-click yourself → Copy User ID) into `OWNER_DISCORD_ID`.
 - [ ] Email: a Gmail address + **app password** (Google Account → Security → App passwords) in `agents/email/.env`.
 - [ ] Optional: your Google Calendar's secret iCal address, as `CALENDAR_ICS_URL` in `agents/briefing/.env`.
+- [ ] Optional: a free [Spoonacular](https://spoonacular.com/food-api/console) API key, as `SPOONACULAR_API_KEY` in
+      `agents/recipes/.env`, for well-rated published recipes (free plan: about 30 recipe lookups a day). Without
+      it, Alfred writes recipes himself.
 - [ ] `config/owner.yaml`: name, `address_as: "Master Brandon"`, timezone, **location**, RSS feeds, default servings, food preferences.
 - [ ] A microphone (the laptop's built-in mic array works for `dev`; a USB mic for the Pi) and laptop speakers.
 - [ ] Windows: Docker Desktop with WSL2, Python 3.11+, Git.
@@ -125,8 +128,14 @@ Slash commands (in the DM): `/brief`, `/status`, `/cost`, `/agents`, `/weather`,
   **Done / 10 min / 1 hour / Tomorrow** buttons. They're stored in SQLite, so they survive restarts, and anything
   that came due while Alfred was off is delivered when he's back. Reminders never produce audio.
 * **Recipes:** "I want to eat chicken parm", "a recipe for chili for 4", "what can I make with chicken and rice?".
-  The recipe card (ingredients grouped by store section, staples marked) comes with **🛒 Add all** and
-  **🛒 Add, skip staples** buttons.
+  Alfred looks up the 10 most relevant published recipes on [Spoonacular](https://spoonacular.com/food-api) and picks
+  the best one by **score and number of likes together** (a Bayesian average): a 99/100 recipe with 3 likes loses
+  to an 85/100 one with 900, because a few votes are weak evidence. Recipes with an ingredient you avoid are
+  skipped, and the winner is scaled to your servings, with no model call. With no Spoonacular key, or when nothing
+  fits, Alfred writes the recipe instead. The recipe card (ingredients grouped by store section, staples marked,
+  score, likes and a link to the original) comes with **🛒 Add all** and **🛒 Add, skip staples** buttons.
+  (Allrecipes and its sister sites forbid automated scraping and AI use in their terms, so Alfred doesn't read
+  them.)
 * **Food preferences:** "I don't eat mushrooms" is remembered, and only the recipes agent sees it. Recipes are
   checked in code, and a slip is retried once. Permanent ones can also go in `food_preferences` in `owner.yaml`.
 * **Shopping list:** "add eggs", "what's on the list?", "remove milk", "clear the list", or `/list`. Same item +
