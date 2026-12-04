@@ -1,7 +1,7 @@
 # Egress proxy: the ONLY way an agent reaches the internet (spec section 7.4).
 # Per-agent allow rules are generated into egress-proxy/generated/rules.conf by
 # tools/gen_compose.py and mounted read-only at /etc/squid/alfred.
-FROM alpine:3.20
+FROM alpine:3.25
 
 RUN apk add --no-cache squid \
  && mkdir -p /etc/squid/alfred \

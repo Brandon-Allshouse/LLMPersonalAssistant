@@ -14,7 +14,7 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin agent
 
 COPY sdk/requirements.txt /tmp/sdk-requirements.txt
 COPY agents/${AGENT}/requirements.txt /tmp/agent-requirements.txt
-RUN pip install -r /tmp/sdk-requirements.txt -r /tmp/agent-requirements.txt && rm /tmp/*.txt
+RUN pip install --upgrade pip==26.3 setuptools==84.2.1 && pip install -r /tmp/sdk-requirements.txt -r /tmp/agent-requirements.txt && rm /tmp/*.txt
 
 COPY sdk/alfred_agent /opt/sdk/alfred_agent
 # Read-only email: remove the stdlib SMTP client so this image cannot send mail at all.

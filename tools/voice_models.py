@@ -104,7 +104,7 @@ def fetch(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     req = urllib.request.Request(url, headers={"User-Agent": "alfred-voice-models"})
-    with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:  # noqa: S310 - https only, checked above
+    with urllib.request.urlopen(req, timeout=60) as resp, tmp.open("wb") as out:  # nosec B310 - https only, checked above
         total = 0
         while block := resp.read(1 << 20):
             total += len(block)

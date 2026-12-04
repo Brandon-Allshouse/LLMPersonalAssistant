@@ -124,7 +124,7 @@ def main() -> None:
     except TTSUnavailable as exc:
         log.error("text-to-speech disabled", extra={"error": str(exc)})
     log.info("voice service ready", extra={"stt": stt.name if stt else None, "tts": tts.name if tts else None})
-    uvicorn.run(build_app(token, stt, tts), host="0.0.0.0", port=8300, log_config=None, server_header=False)
+    uvicorn.run(build_app(token, stt, tts), host="0.0.0.0", port=8300, log_config=None, server_header=False)  # nosec B104 - container-internal listen; exposure is set by compose networks/ports
 
 
 if __name__ == "__main__":

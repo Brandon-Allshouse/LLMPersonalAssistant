@@ -8,3 +8,4 @@
 *.md       text eol=lf
 Dockerfile text eol=lf
 *.ps1      text eol=crlf
+.githooks/*  text eol=lf

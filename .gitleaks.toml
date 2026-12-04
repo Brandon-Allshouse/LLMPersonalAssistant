@@ -1,0 +1,12 @@
+# gitleaks configuration: the default rules, plus narrowly scoped exceptions.
+# Every exception must say why, and must match as tightly as possible.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 checksums of public voice model files (keys like 'tokenizer.json' trip the generic-api-key rule)"
+condition = "AND"                                   # BOTH the file and the value shape must match
+paths = ['''^config/voice-models\.lock\.yaml$''']
+regexTarget = "secret"
+regexes = ['''^[0-9a-f]{64}$''']

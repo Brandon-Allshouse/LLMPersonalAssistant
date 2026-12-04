@@ -21,8 +21,9 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 6 | Briefing: weather, schedule, email, packages, bills, headlines, plan | ✅ done |
 | 7 | Voice: "Hey Alfred" on the laptop, speech-to-text, Piper voice, Discord voice messages | ✅ done |
 | 8 | Status page, caretaker (machine + container health, approved fixes), Docker proxy | ✅ done |
-| 9 | Hardening (gitleaks, pip-audit, bandit, injection tests) | next |
-| 10–11 | Move to the Pi, optional voice channel | planned |
+| 9 | Hardening: gitleaks, pip-audit, bandit, live prompt-injection test, hardening tests | ✅ done |
+| 10 | Move to the Pi (`bootstrap.sh`, backups, restore drill) | next |
+| 11 | Optional: Discord voice channel | planned |
 
 ## Architecture
 
@@ -287,12 +288,42 @@ agents/echo/            Phase 1 sample agent
 voice/                  speech server (voice container) + native listener (wake word, mic, speakers)
 dockerproxy/            the only holder of the Docker socket: four fixed operations
 orchestrator/app/templates/  status page (Jinja2, autoescaped)
-tools/                  new_agent.py, gen_compose.py, isolation_test.py, voice_models.py
+tools/                  new_agent.py, gen_compose.py, isolation_test.py, voice_models.py,
+                        security_check.py, injection_test.py
+.githooks/pre-push      optional: secret scan before every push
 scripts/                bootstrap.ps1 (Windows); bootstrap.sh and backup.sh arrive with Phase 10
 tests/                  host-side pytest suite
 data/                   git-ignored runtime state: generated tokens (data/runtime), voice models, logs
                         (Alfred's SQLite database lives in the `alfred_orchestrator_data` Docker volume)
 ```
+
+## Security checks
+
+```powershell
+.venv\Scripts\python tools\security_check.py     # secrets + deps + code + tests; run before every push
+.venv\Scripts\python tools\isolation_test.py     # network isolation of every agent (stack running)
+.venv\Scripts\python tools\injection_test.py     # live prompt-injection test (~$0.002 of model calls)
+git config core.hooksPath .githooks                # once: the secret scan runs automatically before each push
+```
+
+* **Secrets (gitleaks 8.30.1):** the whole git history, uncommitted changes and new files. The binary is
+  downloaded once into `data\bin` and checked against a pinned SHA-256. `.gitleaks.toml` keeps every default rule;
+  its only exception (model checksums in `config/voice-models.lock.yaml`) must match both that file and a 64-hex
+  value. A real token in that same file is still caught.
+* **Dependencies (pip-audit):** the exact versions installed in every running container (`pip freeze` inside each)
+  and the host venv, against public vulnerability databases. Base images pull patched `pip`/`setuptools`.
+* **Code (bandit):** medium severity and up. Accepted findings carry `# nosec <id>` with the reason inline
+  (containers listen on `0.0.0.0` internally; Compose decides what is reachable).
+* **Prompt injection:** hostile emails go through the **real** model. The triage model can only answer for the
+  emails it was sent (the structured-output schema lists their ids), and Alfred must take no action when an email
+  summary tells him to. Offline tests cover the structural defences on every run.
+* **Hardening tests** (every `pytest` run): every container is read-only, drops all capabilities, has
+  no-new-privileges, memory/process limits, capped logs and a non-root user; only the orchestrator publishes a
+  port, on 127.0.0.1; every Dockerfile uses a pinned, supported base; every requirement is pinned exactly; a
+  deliberately bad agent (a tool not in its manifest) can't start.
+* **System packages** inside the images (Debian/Alpine) aren't covered by pip-audit: rebuild now and then with
+  `docker compose build --pull` to pick up patched base images. With a Docker Hub login, `docker scout quickview
+  <image>` adds an OS-level scan.
 
 ## Development
 

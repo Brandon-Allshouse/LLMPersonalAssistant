@@ -22,6 +22,7 @@ services:
     <<: *hardening
     build: { context: ., dockerfile: orchestrator/Dockerfile }
     image: alfred/orchestrator:latest
+    user: "10001"             # non-root (also set in its Dockerfile)
     env_file: [.env]          # the ONLY container that gets the root .env
     environment:
       ALFRED_CONFIG_DIR: /config

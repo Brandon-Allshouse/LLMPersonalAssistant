@@ -262,3 +262,18 @@ def test_owner_today_uses_timezone(mod) -> None:
     from zoneinfo import ZoneInfo
     assert mod.owner_today("Pacific/Kiritimati") == dt.datetime.now(ZoneInfo("Pacific/Kiritimati")).date()
     assert mod.owner_today("Not/AZone") == dt.date.today() and mod.owner_today(None) == dt.date.today()
+
+
+def test_triage_schema_limits_ids_and_drops_strays(mod, monkeypatch) -> None:
+    """Injection defence: the model can only answer for the emails it was sent; strays are dropped in code too."""
+    schema = mod.schema_for([5, 9])
+    assert schema["properties"]["emails"]["items"]["properties"]["id"] == {"type": "integer", "enum": [5, 9]}
+    assert "enum" not in json.dumps(mod.MODEL_SCHEMA["properties"]["emails"]["items"]["properties"]["id"])
+    calls = _fake_model(mod, monkeypatch, [
+        {"id": 5, "category": "fyi", "summary": "ok", "package": None, "bill": None},
+        {"id": 999, "category": "urgent", "summary": "smuggled", "package": None, "bill": None}])
+    parsing = importlib.import_module("app.parsing")
+    mail = parsing.Mail(uid=5, sender="a", subject="s", date="", body="b", bulk=False)
+    import asyncio
+    verdicts = asyncio.run(mod.triage([mail]))
+    assert list(verdicts) == [5] and calls[0][1]["json_schema"]["properties"]["emails"]["items"]["properties"]["id"]["enum"] == [5]

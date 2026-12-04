@@ -170,6 +170,38 @@ def _entry(m: Mail, verdict: dict[str, Any] | None) -> dict[str, Any]:
             "summary": str(v.get("summary") or m.subject)[:400], "package": pkg, "bill": bill}
 
 
+def schema_for(ids: list[int]) -> dict[str, Any]:
+    """MODEL_SCHEMA with ``id`` limited to the emails actually sent, so the model cannot even
+    produce a verdict for an email smuggled inside another email's text (structured outputs
+    enforce the enum during generation)."""
+    schema = json.loads(json.dumps(MODEL_SCHEMA))
+    schema["properties"]["emails"]["items"]["properties"]["id"] = {"type": "integer", "enum": list(ids)}
+    return schema
+
+
+async def triage(mails: list[Mail]) -> dict[int, dict[str, Any]]:
+    """One batched, schema-constrained model call for ``mails``: {uid: verdict}. No mail -> no call.
+
+    Email text is untrusted: it reaches the model only inside <email> delimiters
+    it cannot close, the model has no tools, and its answer must match
+    ``MODEL_SCHEMA`` (verdicts for unknown ids are ignored by the caller).
+
+    Raises:
+        RuntimeError: If the model call fails or returns something unparseable.
+    """
+    if not mails:
+        return {}
+    ids = [m.uid for m in mails]
+    try:
+        resp = await agent.gateway.complete([{"role": "user", "content": to_prompt(mails)}],
+                                            system=agent.skill, tier="small", max_tokens=2048,
+                                            json_schema=schema_for(ids))
+        return {int(v["id"]): v for v in json.loads(resp["text"]).get("emails", [])
+                if "id" in v and int(v["id"]) in ids}
+    except (GatewayError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"triage model call failed: {type(exc).__name__}") from exc
+
+
 @agent.task("check")
 async def check(req: TaskRequest) -> TaskResult:
     """Triage new mail since the state Alfred passed in."""
@@ -187,16 +219,7 @@ async def check(req: TaskRequest) -> TaskResult:
 
     mails: list[Mail] = fetched["mails"]
     to_model = [m for m in mails if m.needs_model()]
-    verdicts: dict[int, dict[str, Any]] = {}
-    if to_model:  # no new (non-bulk) mail -> no model call at all
-        try:
-            resp = await agent.gateway.complete([{"role": "user", "content": to_prompt(to_model)}],
-                                                system=agent.skill, tier="small", max_tokens=2048,
-                                                json_schema=MODEL_SCHEMA)
-            verdicts = {int(v["id"]): v for v in json.loads(resp["text"]).get("emails", []) if "id" in v}
-        except (GatewayError, ValueError, KeyError, TypeError) as exc:
-            raise RuntimeError(f"triage model call failed: {type(exc).__name__}") from exc
-
+    verdicts = await triage(to_model)
     entries = [_entry(m, verdicts.get(m.uid) if m in to_model else {"category": "ignore"}) for m in mails]
     kept = [e for e in entries if e["category"] != "ignore"][:40]
     result = {"kind": "check", "account": user, "checked": len(mails), "ignored": len(entries) - len(kept),

@@ -14,7 +14,7 @@ RUN useradd --uid 10001 --create-home --home-dir /home/alfred --shell /usr/sbin/
 
 COPY sdk/requirements.txt /tmp/sdk-requirements.txt
 COPY voice/requirements.txt /tmp/voice-requirements.txt
-RUN pip install -r /tmp/sdk-requirements.txt -r /tmp/voice-requirements.txt && rm /tmp/*.txt
+RUN pip install --upgrade pip==26.3 setuptools==84.2.1 && pip install -r /tmp/sdk-requirements.txt -r /tmp/voice-requirements.txt && rm /tmp/*.txt
 
 COPY sdk/alfred_agent /opt/sdk/alfred_agent
 COPY voice/__init__.py voice/config.py voice/audio.py voice/textclean.py voice/stt.py voice/tts.py \

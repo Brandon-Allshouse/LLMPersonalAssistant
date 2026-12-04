@@ -20,6 +20,7 @@ services:
       context: .
       dockerfile: orchestrator/Dockerfile
     image: alfred/orchestrator:latest
+    user: '10001'
     env_file:
     - .env
     environment:

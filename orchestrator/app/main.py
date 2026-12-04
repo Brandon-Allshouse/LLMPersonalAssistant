@@ -361,9 +361,9 @@ async def serve() -> None:
     servers = [
         uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker, reminders, voice,
                                                        status_gather, owner.get("timezone", settings.timezone)),
-                                      host="0.0.0.0",
+                                      host="0.0.0.0",  # nosec B104 - see compose: 8100 published to 127.0.0.1 only, 8200 on internal nets
                                       port=settings.public_port, log_config=None, server_header=False)),
-        uvicorn.Server(uvicorn.Config(build_gateway_app(registry, gateway), host="0.0.0.0",
+        uvicorn.Server(uvicorn.Config(build_gateway_app(registry, gateway), host="0.0.0.0",  # nosec B104 - see compose: 8100 published to 127.0.0.1 only, 8200 on internal nets
                                       port=settings.gateway_port, log_config=None, server_header=False)),
     ]
     tasks = [asyncio.create_task(_health_loop(registry, db, settings))]

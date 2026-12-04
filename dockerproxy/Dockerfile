@@ -11,7 +11,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN useradd --uid 10001 --create-home --home-dir /home/alfred --shell /usr/sbin/nologin alfred
 COPY sdk/requirements.txt /tmp/sdk-requirements.txt
-RUN pip install -r /tmp/sdk-requirements.txt && rm /tmp/*.txt
+RUN pip install --upgrade pip==26.3 setuptools==84.2.1 && pip install -r /tmp/sdk-requirements.txt && rm /tmp/*.txt
 COPY sdk/alfred_agent /opt/sdk/alfred_agent
 COPY dockerproxy/__init__.py dockerproxy/app.py /srv/dockerproxy/
 

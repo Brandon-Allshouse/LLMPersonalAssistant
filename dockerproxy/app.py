@@ -136,7 +136,7 @@ def main() -> None:
     if len(token) < 24:
         raise RuntimeError("DOCKER_PROXY_TOKEN missing: run tools/gen_compose.py")
     transport = httpx.AsyncHTTPTransport(uds=os.environ.get("DOCKER_SOCKET", "/var/run/docker.sock"))
-    uvicorn.run(build_app(token, transport), host="0.0.0.0", port=8400, log_config=None, server_header=False)
+    uvicorn.run(build_app(token, transport), host="0.0.0.0", port=8400, log_config=None, server_header=False)  # nosec B104 - container-internal listen; exposure is set by compose networks/ports
 
 
 if __name__ == "__main__":

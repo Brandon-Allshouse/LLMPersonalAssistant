@@ -13,7 +13,7 @@ RUN mkdir -p /data && chown alfred:alfred /data
 
 COPY sdk/requirements.txt /tmp/sdk-requirements.txt
 COPY orchestrator/requirements.txt /tmp/orch-requirements.txt
-RUN pip install -r /tmp/sdk-requirements.txt -r /tmp/orch-requirements.txt && rm /tmp/*.txt
+RUN pip install --upgrade pip==26.3 setuptools==84.2.1 && pip install -r /tmp/sdk-requirements.txt -r /tmp/orch-requirements.txt && rm /tmp/*.txt
 
 COPY sdk/alfred_agent /opt/sdk/alfred_agent
 COPY orchestrator/app /srv/app

@@ -133,7 +133,7 @@ def _agent_service(m: Manifest) -> dict[str, Any]:
         "read_only": True,
         "cap_drop": ["ALL"],
         "security_opt": ["no-new-privileges:true"],
-        "tmpfs": ["/tmp:size=16m"],
+        "tmpfs": ["/tmp:size=16m"],  # nosec B108 - the container's private tmpfs mount, not a temp file
         "mem_limit": m.mem_limit,
         "pids_limit": m.pids_limit,
         # Later files win: generated tokens override anything in the agent's own .env.
