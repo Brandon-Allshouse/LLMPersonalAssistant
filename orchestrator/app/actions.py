@@ -112,7 +112,8 @@ class Actions:
         if action == "restart_container":
             return f"Restart the {params.get('service', '?')} container"
         if action == "prune_images":
-            return "Free Docker disk space (unused build cache and untagged images)"
+            return ("Free Docker disk space: unused build cache and untagged images. This applies to the whole "
+                    "machine, so other Docker projects lose their cache too (their next build is just slower).")
         return action
 
     async def run(self, action: str, params: dict[str, Any]) -> str:

@@ -220,7 +220,7 @@ strict Content-Security-Policy, autoescaped output, rate-limited login, and the 
 | Temperature (Pi only) | > 75°C | > 80°C |
 | Throttling / under-voltage (Pi only) | since boot | now |
 | Load | > 2 × CPUs | |
-| Docker space that could be freed | ≥ 5 GB (proposes a clean-up) | |
+| Docker space that could be freed (counted as `docker system df` does) | ≥ 5 GB (proposes a clean-up) | |
 
 Critical problems arrive at once as a **silent Discord text** (never audio), at most once every 6 hours per problem.
 Warnings appear in the briefing and on the status page. Fixes arrive as an approval card: nothing happens until you

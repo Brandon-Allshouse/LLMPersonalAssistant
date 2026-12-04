@@ -7,6 +7,7 @@ service holds it and exposes **four fixed operations**, nothing passed through:
 * ``GET  /disk``                 Image and build-cache disk use (for "prune" decisions).
 * ``POST /restart/{service}``    Restart one of Alfred's own services (never itself or the orchestrator).
 * ``POST /prune-images``         Remove *dangling* images (untagged leftovers) and unused build cache.
+                                 Docker does this machine-wide, not per project.
 
 It sits on the internal ``net_docker`` network shared only with the
 orchestrator, and every route except ``/health`` needs the generated
@@ -91,9 +92,17 @@ def build_app(token: str, transport: httpx.AsyncBaseTransport) -> FastAPI:
         images = df.get("Images") or []
         dangling = [i for i in images if not [t for t in (i.get("RepoTags") or []) if t != "<none>:<none>"]]
         cache = df.get("BuildCache") or []
+
+        def unique(i: dict[str, Any]) -> int:
+            # Layers shared with other images aren't freed by deleting this one.
+            return max(0, int(i.get("Size") or 0) - max(0, int(i.get("SharedSize") or 0)))
+
+        # Only what a prune would actually free, as `docker system df` counts it: cache that is neither
+        # in use nor shared with an image (shared entries are image layers; deleting them frees nothing).
         return {"images": len(images), "images_bytes": sum(int(i.get("Size") or 0) for i in images),
-                "dangling_images": len(dangling), "dangling_bytes": sum(int(i.get("Size") or 0) for i in dangling),
-                "build_cache_bytes": sum(int(c.get("Size") or 0) for c in cache if not c.get("InUse"))}
+                "dangling_images": len(dangling), "dangling_bytes": sum(unique(i) for i in dangling),
+                "build_cache_bytes": sum(int(c.get("Size") or 0) for c in cache
+                                         if not c.get("InUse") and not c.get("Shared"))}
 
     @app.post("/restart/{service}", dependencies=[Depends(require_token)])
     async def restart(service: str) -> dict[str, Any]:

@@ -59,8 +59,10 @@ class FakeDocker:
             return httpx.Response(200, json=self.containers)
         if path == "/system/df":
             return httpx.Response(200, json={"Images": [{"RepoTags": ["a:latest"], "Size": 100},
-                                                        {"RepoTags": ["<none>:<none>"], "Size": 50}],
-                                             "BuildCache": [{"Size": 1000, "InUse": False}, {"Size": 7, "InUse": True}]})
+                                                        {"RepoTags": ["<none>:<none>"], "Size": 50, "SharedSize": 20}],
+                                             "BuildCache": [{"Size": 1000, "InUse": False, "Shared": False},
+                                                            {"Size": 7, "InUse": True, "Shared": False},
+                                                            {"Size": 8000, "InUse": False, "Shared": True}]})
         if path.endswith("/restart") and request.method == "POST":
             return httpx.Response(204)
         if path == "/images/prune":
@@ -93,7 +95,8 @@ def test_proxy_lists_only_alfreds_containers(docker) -> None:
 
 def test_proxy_disk(docker) -> None:
     d = docker.client.get("/disk", headers=docker.auth).json()
-    assert d == {"images": 2, "images_bytes": 150, "dangling_images": 1, "dangling_bytes": 50, "build_cache_bytes": 1000}
+    # Shared cache (image layers) and shared image layers free nothing, so they don't count (the 8.1 GB bug).
+    assert d == {"images": 2, "images_bytes": 150, "dangling_images": 1, "dangling_bytes": 30, "build_cache_bytes": 1000}
 
 
 def test_proxy_restart_rules(docker) -> None:

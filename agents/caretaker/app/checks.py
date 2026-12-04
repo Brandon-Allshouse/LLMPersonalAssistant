@@ -100,5 +100,5 @@ def evaluate(m: Machine, containers: list[dict[str, Any]] | None,
     elif reclaim is not None and (reclaim >= RECLAIM_WARN_GB or
                                   (m.disk_used_pct or 0) > DISK_WARN and reclaim >= 0.5):
         proposal = {"action": "prune_images", "params": {},
-                    "reason": f"frees about {reclaim:.1f} GB (unused build cache and untagged images)"}
+                    "reason": f"frees about {reclaim:.1f} GB"}
     return findings, proposal, reclaim
