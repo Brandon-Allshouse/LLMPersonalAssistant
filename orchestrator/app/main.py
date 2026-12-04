@@ -137,6 +137,13 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
     async def health() -> dict[str, Any]:
         return {"status": "ok", "service": "alfred", "profile": settings.profile}
 
+    @app.post("/api/voice/listening", dependencies=[Depends(require_voice)])
+    async def listening(x_selftest: str = Header(default="")) -> dict[str, Any]:
+        """The wake word fired on a machine with no speaker (the Pi): say so in Discord instead of a chime."""
+        if x_selftest != "1" and voice is not None and voice.discord is not None:
+            await voice.discord.send_text("🎙 Listening…")
+        return {"ok": True}
+
     @app.post("/api/voice", dependencies=[Depends(require_voice)])
     async def mic_request(request: Request, x_has_speaker: str = Header(default="1")) -> dict[str, Any]:
         """One spoken request from the native listener: WAV in, text (and maybe WAV) out."""

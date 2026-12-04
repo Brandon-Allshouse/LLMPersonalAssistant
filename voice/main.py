@@ -1,10 +1,17 @@
 """Native voice listener: "Hey Alfred" -> record one request -> Alfred -> play the reply.
 
-Runs on the Windows laptop outside Docker (spec section 4)::
+Runs natively on the Windows laptop (Docker Desktop can't reach the mic), and
+in the ``voice-listener`` container on the Pi with ``/dev/snd`` (spec section 4)::
 
     .venv\\Scripts\\python -m voice.main                 # listen
     .venv\\Scripts\\python -m voice.main --test-mic      # show mic levels and wake-word scores
     .venv\\Scripts\\python -m voice.main --record-bench  # record phrases for the STT benchmark
+    python -m voice.main --selftest                      # models load, Alfred reachable, audio devices
+
+Settings: on the laptop they come from the root ``.env`` and ``config/``; in
+the container, from environment variables (``ALFRED_URL``, ``VOICE_API_TOKEN``,
+``VOICE_CONFIG``, ``VOICE_MODELS_DIR``, ``LISTENER_DEVICE``,
+``LISTENER_LOCAL_OUTPUT``), so the container never sees the whole ``.env``.
 
 Flow per request: the wake word fires -> a short, quiet chime -> record until
 the owner stops talking (Silero VAD, at most 15 s) -> POST the WAV to Alfred
@@ -116,18 +123,35 @@ def run_conversation(first: np.ndarray, send: Callable[[np.ndarray], dict[str, A
 
 
 class AlfredClient:
-    """Talks to the orchestrator's ``/api/voice`` on localhost.
+    """Talks to the orchestrator's ``/api/voice`` endpoints.
 
     Args:
-        port: ``ORCHESTRATOR_PORT``.
-        token: ``VOICE_API_TOKEN`` (only valid for ``/api/voice``).
+        base_url: ``http://127.0.0.1:<ORCHESTRATOR_PORT>`` on the laptop, ``http://alfred:8100`` in the Pi container.
+        token: ``VOICE_API_TOKEN`` (only valid for ``/api/voice*``).
     """
 
-    def __init__(self, port: int, token: str) -> None:
+    def __init__(self, base_url: str, token: str) -> None:
         import httpx
 
-        self._http = httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=120,
-                                  headers={"Authorization": f"Bearer {token}"})
+        self._http = httpx.Client(base_url=base_url, timeout=120, headers={"Authorization": f"Bearer {token}"})
+
+    def healthy(self) -> bool:
+        """True if Alfred answers (``/health`` needs no token)."""
+        import httpx
+
+        try:
+            return self._http.get("/health", timeout=5).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def listening(self) -> None:
+        """Ask Alfred to post "🎙 Listening…" (used when there is no local speaker for a chime)."""
+        import httpx
+
+        try:
+            self._http.post("/api/voice/listening", timeout=5)
+        except httpx.HTTPError:
+            pass   # the request itself still goes through; this is only a courtesy
 
     def ask(self, wav: bytes, has_speaker: bool) -> dict[str, Any]:
         """Send one recorded request; return Alfred's answer.
@@ -141,8 +165,12 @@ class AlfredClient:
         return r.json()
 
 
-def listen(models_dir: Path, client: AlfredClient, wake: WakeConfig, device: int | None) -> None:
-    """The main loop. Runs until Ctrl+C."""
+def listen(models_dir: Path, client: AlfredClient, wake: WakeConfig, device: int | str | None,
+           local_output: bool = True) -> None:
+    """The main loop. Runs until Ctrl+C.
+
+    ``local_output=False`` (the Pi, no speaker): no chime; Alfred posts "🎙 Listening…" in Discord instead.
+    """
     import httpx
 
     from .audio_io import Microphone, has_output_device, play
@@ -150,7 +178,7 @@ def listen(models_dir: Path, client: AlfredClient, wake: WakeConfig, device: int
 
     ww = WakeWord(models_dir, wake.model, wake.threshold)
     vad = SpeechDetector(models_dir)
-    speaker = has_output_device()
+    speaker = local_output and has_output_device()
     ding = chime()
     follow_up_cfg = wake.model_copy(update={"start_timeout_s": wake.follow_up_timeout_s})
     with Microphone(device) as mic:
@@ -166,6 +194,8 @@ def listen(models_dir: Path, client: AlfredClient, wake: WakeConfig, device: int
             gain = auto_gain(max(float(np.abs(f).max()) for f in recent), max_gain=wake.max_gain)
             if wake.chime and speaker:
                 play(ding, 22_050)           # frames keep queueing meanwhile and are recorded
+            elif not speaker:
+                client.listening()           # spec section 11: no speaker -> a Discord "Listening…" note
             pcm, stats = record_request(mic, vad, wake, gain)
             if pcm is None:
                 print(f"(nothing heard: gain x{stats['gain']}, loudest {int(stats['level'])}, best speech score "
@@ -201,7 +231,7 @@ def listen(models_dir: Path, client: AlfredClient, wake: WakeConfig, device: int
             ww.reset()
 
 
-def test_mic(models_dir: Path, wake: WakeConfig, device: int | None, seconds: float = 15) -> None:
+def test_mic(models_dir: Path, wake: WakeConfig, device: int | str | None, seconds: float = 15) -> None:
     """Print the mic level, speech probability and wake-word score, to tune thresholds."""
     from .audio_io import Microphone
     from .wakeword import SpeechDetector, WakeWord
@@ -222,7 +252,7 @@ def test_mic(models_dir: Path, wake: WakeConfig, device: int | None, seconds: fl
                   f"wake {score:.2f}{mark}", flush=True)
 
 
-def record_bench(models_dir: Path, wake: WakeConfig, device: int | None) -> None:
+def record_bench(models_dir: Path, wake: WakeConfig, device: int | str | None) -> None:
     """Record the benchmark phrases into ``data/voice-bench`` (NN.wav + NN.txt)."""
     from .audio_io import Microphone
     from .bench import PHRASES
@@ -245,29 +275,91 @@ def record_bench(models_dir: Path, wake: WakeConfig, device: int | None) -> None
     print(f"\nDone. Recordings are in {out} (git-ignored).")
 
 
+def settings_from(env_file: dict[str, str], environ: dict[str, str]) -> dict[str, Any]:
+    """Listener settings: process environment first (the Pi container), then the root ``.env`` (the laptop)."""
+    def pick(key: str, default: str = "") -> str:
+        return environ.get(key) or env_file.get(key) or default
+
+    device = pick("LISTENER_DEVICE")
+    return {
+        "url": pick("ALFRED_URL", f"http://127.0.0.1:{pick('ORCHESTRATOR_PORT', '8100')}"),
+        "token": pick("VOICE_API_TOKEN"),
+        "config": Path(pick("VOICE_CONFIG", str(ROOT / "config" / "voice.yaml"))),
+        "models": Path(pick("VOICE_MODELS_DIR", str(ROOT / "data" / "voice-models"))),
+        "device": (int(device) if device.isdigit() else device) or None,
+        "local_output": pick("LISTENER_LOCAL_OUTPUT", "1") not in {"0", "false", "no"},
+    }
+
+
+def selftest(s: dict[str, Any]) -> int:
+    """Check what can be checked without speaking: models, Alfred, token, audio devices. Exit 0 if usable."""
+    import httpx
+
+    ok = True
+    cfg = load_voice_config(s["config"])
+    try:
+        from .wakeword import SpeechDetector, WakeWord
+
+        WakeWord(s["models"], cfg.wake.model, cfg.wake.threshold)
+        SpeechDetector(s["models"])
+        print(f"ok    wake word '{cfg.wake.model}' and speech detector load")
+    except (FileNotFoundError, ImportError) as exc:
+        print(f"FAIL  models: {exc}")
+        ok = False
+    client = AlfredClient(s["url"], s["token"])
+    if client.healthy():
+        print(f"ok    Alfred reachable at {s['url']}")
+    else:
+        print(f"FAIL  Alfred not reachable at {s['url']}")
+        ok = False
+    try:
+        # An empty body is rejected after authentication: 401 means a bad token, anything else means it was accepted.
+        r = client._http.post("/api/voice/listening", headers={"X-Selftest": "1"}, timeout=10)
+        good = r.status_code != 401
+        print(f"{'ok  ' if good else 'FAIL'}  voice token {'accepted' if good else 'refused (check VOICE_API_TOKEN)'}")
+        ok &= good
+    except httpx.HTTPError as exc:
+        print(f"FAIL  token check: {type(exc).__name__}")
+        ok = False
+    try:
+        import sounddevice as sd
+
+        inputs = [d["name"] for d in sd.query_devices() if d["max_input_channels"] > 0]
+        print(f"{'ok  ' if inputs else 'warn'}  {len(inputs)} input device(s){': ' + ', '.join(inputs[:4]) if inputs else ' (plug in the USB mic)'}")
+    except (ImportError, OSError) as exc:
+        print(f"warn  audio system unavailable here ({type(exc).__name__}); fine on a machine without a mic")
+    print("SELFTEST PASSED" if ok else "SELFTEST FAILED")
+    return 0 if ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse arguments and run the chosen mode."""
-    ap = argparse.ArgumentParser(description="Alfred's native voice listener")
+    import os
+
+    ap = argparse.ArgumentParser(description="Alfred's voice listener")
     ap.add_argument("--test-mic", action="store_true", help="show levels and wake-word scores")
     ap.add_argument("--record-bench", action="store_true", help="record phrases for the STT benchmark")
-    ap.add_argument("--device", type=int, default=None, help="input device index (python -m sounddevice)")
+    ap.add_argument("--selftest", action="store_true", help="check models, Alfred and audio devices, then exit")
+    ap.add_argument("--device", default=None, help="input device index or name (python -m sounddevice)")
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING)
-    cfg = load_voice_config(ROOT / "config" / "voice.yaml")
-    models = ROOT / "data" / "voice-models"
+    s = settings_from(read_env(ROOT / ".env"), dict(os.environ))
+    if args.device is not None:
+        s["device"] = int(args.device) if str(args.device).isdigit() else args.device
+    cfg = load_voice_config(s["config"])
+    if args.selftest:
+        return selftest(s)
     if args.test_mic:
-        test_mic(models, cfg.wake, args.device)
+        test_mic(s["models"], cfg.wake, s["device"])
         return 0
     if args.record_bench:
-        record_bench(models, cfg.wake, args.device)
+        record_bench(s["models"], cfg.wake, s["device"])
         return 0
-    env = read_env(ROOT / ".env")
-    token = env.get("VOICE_API_TOKEN", "")
-    if len(token) < 24:
-        print("VOICE_API_TOKEN is missing from .env (see .env.example).")
+    if len(s["token"]) < 24:
+        print("VOICE_API_TOKEN is missing (see .env.example).")
         return 1
     try:
-        listen(models, AlfredClient(int(env.get("ORCHESTRATOR_PORT", "8100")), token), cfg.wake, args.device)
+        listen(s["models"], AlfredClient(s["url"], s["token"]), cfg.wake, s["device"], s["local_output"])
     except KeyboardInterrupt:
         print("\nStopped.")
     return 0

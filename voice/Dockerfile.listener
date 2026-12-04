@@ -1,0 +1,31 @@
+# Alfred voice LISTENER for the Pi: wake word + VAD + recording, with /dev/snd.
+# (On the Windows laptop the listener runs natively instead: Docker Desktop has no mic.)
+# Only this container gets audio hardware; the speech server (voice/Dockerfile) never does.
+# Built from the repo root. Multi-arch via python:3.11-slim.
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONPATH=/srv
+
+# PortAudio for sounddevice (ALSA backend). No other system packages.
+RUN apt-get update && apt-get install -y --no-install-recommends libportaudio2 \
+ && rm -rf /var/lib/apt/lists/*
+RUN useradd --uid 10001 --create-home --home-dir /home/alfred --shell /usr/sbin/nologin alfred
+
+COPY voice/requirements-listener.txt /tmp/listener-requirements.txt
+# openwakeword is installed without its declared deps: on Linux they pull in
+# tflite-runtime, which Alfred doesn't use (it runs the ONNX models).
+RUN pip install --upgrade pip==26.3 setuptools==84.2.1 && pip install -r /tmp/listener-requirements.txt \
+ && pip install --no-deps openwakeword==0.6.0 && rm /tmp/*.txt
+
+COPY voice/__init__.py voice/config.py voice/audio.py voice/audio_io.py voice/wakeword.py voice/main.py \
+     voice/bench.py voice/stt.py /srv/voice/
+
+WORKDIR /srv
+USER 10001
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
+  CMD ["python", "-c", "import os, urllib.request; urllib.request.urlopen(os.environ['ALFRED_URL'] + '/health', timeout=5)"]
+CMD ["python", "-m", "voice.main"]

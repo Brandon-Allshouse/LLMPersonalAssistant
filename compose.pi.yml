@@ -1,0 +1,36 @@
+# Pi-only additions, layered on top of docker-compose.yml. bootstrap.sh puts
+#   COMPOSE_FILE=docker-compose.yml:compose.pi.yml
+# in the Pi's .env, so plain `docker compose ...` commands include it there and
+# nowhere else. Hand-written (not generated): the agents don't change on the Pi.
+
+services:
+  # Wake word + recording with the USB mic. The ONLY container with audio
+  # hardware (/dev/snd). It talks to Alfred over net_voice with VOICE_API_TOKEN,
+  # which opens /api/voice* only. It gets that one token, never the whole .env.
+  voice-listener:
+    build: { context: ., dockerfile: voice/Dockerfile.listener }
+    image: alfred/voice-listener:latest
+    user: "10001"
+    group_add: ["${AUDIO_GID:-29}"]     # the "audio" group, so /dev/snd is usable without root
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:size=16m"]
+    devices: ["/dev/snd:/dev/snd"]
+    environment:
+      ALFRED_URL: http://alfred:8100
+      VOICE_API_TOKEN: ${VOICE_API_TOKEN:?VOICE_API_TOKEN must be set in .env}
+      VOICE_CONFIG: /config/voice.yaml
+      VOICE_MODELS_DIR: /models
+      LISTENER_LOCAL_OUTPUT: ${LISTENER_LOCAL_OUTPUT:-0}   # 0: no speaker, so "🎙 Listening…" goes to Discord
+      LISTENER_DEVICE: ${LISTENER_DEVICE:-}                # empty = the default input (the USB mic)
+    volumes:
+      - ./config/voice.yaml:/config/voice.yaml:ro
+      - ./data/voice-models/wakeword:/models/wakeword:ro   # wake word + VAD only; no Whisper/Piper here
+    mem_limit: 256m
+    pids_limit: 32
+    logging: { driver: json-file, options: { max-size: "10m", max-file: "3" } }
+    restart: unless-stopped
+    depends_on: [orchestrator]
+    networks:
+      net_voice: {}

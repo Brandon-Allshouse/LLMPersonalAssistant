@@ -49,7 +49,8 @@ GITLEAKS_SHA256 = {   # from the release's checksums.txt, pinned here so a swapp
 }
 CODE_DIRS = ["sdk", "orchestrator", "agents", "voice", "dockerproxy", "tools"]
 REQUIREMENTS = ["sdk/requirements.txt", "orchestrator/requirements.txt", "voice/requirements.txt",
-                "voice/requirements-native.txt", "tools/requirements.txt"]
+                "voice/requirements-native.txt", "voice/requirements-listener.txt",
+                "tools/requirements.txt"]
 NO_PYTHON = {"egress-proxy"}   # Squid image: no pip inside
 
 

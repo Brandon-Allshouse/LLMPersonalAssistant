@@ -26,7 +26,7 @@ from alfred_agent import ToolNotAllowedError
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
 DOCKERFILES = sorted([*ROOT.glob("agents/*/Dockerfile"), ROOT / "orchestrator/Dockerfile", ROOT / "voice/Dockerfile",
-                      ROOT / "dockerproxy/Dockerfile", ROOT / "egress-proxy/Dockerfile"])
+                      ROOT / "voice/Dockerfile.listener", ROOT / "dockerproxy/Dockerfile", ROOT / "egress-proxy/Dockerfile"])
 REQUIREMENTS = sorted({*ROOT.glob("agents/*/requirements.txt"), *ROOT.glob("*/requirements*.txt")})
 
 BAD_AGENT = '''

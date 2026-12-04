@@ -22,7 +22,7 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 7 | Voice: "Hey Alfred" on the laptop, speech-to-text, Piper voice, Discord voice messages | ✅ done |
 | 8 | Status page, caretaker (machine + container health, approved fixes), Docker proxy | ✅ done |
 | 9 | Hardening: gitleaks, pip-audit, bandit, live prompt-injection test, hardening tests | ✅ done |
-| 10 | Move to the Pi (`bootstrap.sh`, backups, restore drill) | next |
+| 10 | Pi-ready: `bootstrap.sh`, arm64 images, USB-mic listener container, Tailscale, backups + restore drill (tested on the laptop; final run on the Pi) | ✅ done |
 | 11 | Optional: Discord voice channel | planned |
 
 ## Architecture
@@ -291,7 +291,8 @@ orchestrator/app/templates/  status page (Jinja2, autoescaped)
 tools/                  new_agent.py, gen_compose.py, isolation_test.py, voice_models.py,
                         security_check.py, injection_test.py
 .githooks/pre-push      optional: secret scan before every push
-scripts/                bootstrap.ps1 (Windows); bootstrap.sh and backup.sh arrive with Phase 10
+scripts/                bootstrap.ps1 (Windows), bootstrap.sh + backup.sh (Pi)
+compose.pi.yml          Pi-only overlay: the USB-mic listener container
 tests/                  host-side pytest suite
 data/                   git-ignored runtime state: generated tokens (data/runtime), voice models, logs
                         (Alfred's SQLite database lives in the `alfred_orchestrator_data` Docker volume)
@@ -334,14 +335,54 @@ git config core.hooksPath .githooks                # once: the secret scan runs 
 docker compose logs -f orchestrator
 ```
 
+## Backups
+
+```powershell
+.venv\Scripts\python tools\backup.py create              # -> data\backups\alfred-backup-<time>.tar.gz
+.venv\Scripts\python tools\backup.py verify <archive>    # checksums + database integrity
+.venv\Scripts\python tools\backup.py drill               # backup -> restore into a scratch volume -> compare
+.venv\Scripts\python tools\backup.py restore <archive> --yes
+```
+
+A backup holds Alfred's database (reminders, shopping list, recipes, preferences, approvals, inbox summaries, usage
+and audit log), copied consistently while Alfred runs, plus `config/owner.yaml` and `config/voice.yaml`, with a
+SHA-256 for every file. **Secrets are left out** unless you add `--include-secrets`: keep your `.env` files in your
+password manager. Restoring checks every checksum first, keeps a copy of the database it replaces, and restarts the
+orchestrator. Images, generated files, tokens and voice models aren't backed up: they're rebuilt.
+
 ## Move from laptop to Pi
 
-> Completed in Phase 10; `bootstrap.sh` is not written yet. The intended flow is:
+Everything Pi-specific is built and tested on the laptop already: every image builds and runs on arm64
+(`tools/arch_check.py`), `bootstrap.sh` runs end to end in a Debian arm64 container (`tools/bootstrap_test.py`),
+the listener container passes its self-test against Alfred, and the restore drill passes.
 
-1. Flash Raspberry Pi OS (64-bit) and clone this repository.
-2. Copy your `.env`, `agents/*/.env` and `config/owner.yaml` from your password manager.
-3. Set `PROFILE=pi` and `AUDIO_OUTPUT=discord` in `.env`, set `DOCKER_GID` to the docker group's ID
-   (`stat -c %g /var/run/docker.sock`), and run `python3 tools/voice_models.py` (checksums are verified against the
-   committed lock).
-4. Run `scripts/bootstrap.sh`. It installs Docker, log caps, the timezone, unattended upgrades and Tailscale, then runs
-   the one-time Claude login inside the orchestrator container.
+**What changes on the Pi:** `PROFILE=pi`; the voice listener runs in its own container with the USB mic
+(`compose.pi.yml`, the only container with `/dev/snd`); spoken replies arrive as Discord voice messages
+(`AUDIO_OUTPUT=discord`) and "🎙 Listening…" replaces the chime; the status page is reached over Tailscale; the
+caretaker adds temperature and throttling checks.
+
+1. **Before you switch:** on the laptop, `python tools/backup.py create` and copy the archive to a USB stick.
+   Make sure your password manager has the root `.env`, `agents/email/.env` and `agents/briefing/.env`.
+2. **Flash** Raspberry Pi OS (64-bit) with Raspberry Pi Imager (set a user, Wi-Fi and SSH there), boot, `ssh` in.
+3. **Clone:** `git clone https://github.com/Brandon-Allshouse/LLMPersonalAssistant.git && cd LLMPersonalAssistant`
+4. **Secrets:** create `.env`, `agents/email/.env`, `agents/briefing/.env` from your password manager
+   (`chmod 600` them). Or skip `.env`: bootstrap creates one with fresh tokens and lists what to fill in.
+5. **Run** `./scripts/bootstrap.sh`. The first run adds you to the `docker` group: log out, log in, run it again.
+   It installs Docker (signed apt repo, capped logs), sets the timezone, turns on unattended security updates,
+   installs Tailscale, builds `.venv`, sets the Pi values in `.env` (`PROFILE`, `AUDIO_OUTPUT`, `COMPOSE_FILE`,
+   `DOCKER_GID`, `AUDIO_GID`), downloads and checksums the voice models, builds and starts everything, and runs the
+   listener's self-test. Try it first with `DRY_RUN=1 ./scripts/bootstrap.sh` to see every system change it would make.
+6. **Tailscale:** `sudo tailscale up`, then run bootstrap once more: the status page appears at
+   `https://<pi-name>.<tailnet>.ts.net/status` for your own devices only. Alfred itself stays bound to 127.0.0.1.
+7. **Restore your data:** copy the backup from the USB stick, then
+   `.venv/bin/python tools/backup.py restore <archive> --yes`.
+8. **Daily backups** to somewhere that isn't the SD card:
+   `BACKUP_DIR=/mnt/usb/alfred-backups ./scripts/bootstrap.sh` installs a 03:30 systemd timer.
+9. **Check:** `.venv/bin/python tools/isolation_test.py`, `.venv/bin/python tools/security_check.py`, a DM to
+   Alfred, and "Alfred, what's the weather?" at the USB mic (the reply arrives as a Discord voice message).
+
+**Restore drill** (spec Phase 10): a fresh SD card + steps 2–7 = a working Alfred with your reminders, list and
+history. Practise it once while the old card still works.
+
+The spec mentions a one-time Claude login on the Pi: not needed. Alfred uses an Anthropic API key
+(`ANTHROPIC_API_KEY` in `.env`), so moving it is just copying `.env`.
