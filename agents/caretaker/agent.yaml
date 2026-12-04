@@ -1,0 +1,25 @@
+# Manifest for the caretaker agent. The ONLY source of truth for its permissions.
+# Pure code: no model, no internet, no secrets, no host mounts, no Docker access.
+# It reads its own container's /proc and /sys (which describe the machine) and
+# gets container status from Alfred. It may only PROPOSE the two actions below.
+
+name: caretaker
+description: "Checks the machine's health (memory, disk, load, uptime; temperature and throttling on the Pi) and Alfred's containers, and proposes fixes (restart a container, free Docker disk space) for the owner's approval. Use task 'check' for 'how is the system?'."
+version: 1
+model_tier: none
+escalation_allowed: false
+task_types: [check]
+tools: []
+egress: []
+secrets: []
+proposed_actions: [restart_container, prune_images]
+schedule:
+  - cron: "*/15 * * * *"      # every 15 minutes; Alfred triggers it and adds container status
+    task_type: check
+budget_usd_per_day: 0
+mem_limit: 64m
+output_schema: schema.json
+owner_context: []
+payload_schema:
+  type: object
+  properties: {}

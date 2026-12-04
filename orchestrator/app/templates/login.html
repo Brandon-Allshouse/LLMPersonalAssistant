@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alfred · sign in</title>
+<link rel="stylesheet" href="/status/style.css">
+</head>
+<body class="login">
+<main>
+  <h1>Alfred</h1>
+  <p class="muted">Private status page. Sign in with the <code>STATUS_PAGE_TOKEN</code> from your <code>.env</code>.</p>
+  {% if error %}<p class="critical">{{ error }}</p>{% endif %}
+  <form method="post" action="/status/login">
+    <input type="password" name="token" autocomplete="current-password" placeholder="Token" required autofocus>
+    <button>Sign in</button>
+  </form>
+</main>
+</body>
+</html>

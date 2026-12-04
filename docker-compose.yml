@@ -35,7 +35,14 @@ services:
     pids_limit: 128
     networks:
       net_alfred: {}
+      net_voice:
+        aliases:
+        - alfred
+      net_docker: {}
       net_briefing:
+        aliases:
+        - alfred
+      net_caretaker:
         aliases:
         - alfred
       net_echo:
@@ -53,6 +60,71 @@ services:
       net_weather:
         aliases:
         - alfred
+  docker-proxy:
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: dockerproxy/Dockerfile
+    image: alfred/docker-proxy:latest
+    user: '10001'
+    group_add:
+    - ${DOCKER_GID:-0}
+    env_file:
+    - path: data/runtime/docker-proxy.env
+      required: true
+    volumes:
+    - /var/run/docker.sock:/var/run/docker.sock
+    mem_limit: 96m
+    pids_limit: 32
+    networks:
+      net_docker: {}
+  voice:
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: voice/Dockerfile
+    image: alfred/voice:latest
+    user: '10001'
+    env_file:
+    - path: data/runtime/voice.env
+      required: true
+    environment:
+      STT_BACKEND: ${STT_BACKEND:-local}
+      VOICE_CONFIG: /config/voice.yaml
+      VOICE_MODELS_DIR: /models
+      OMP_NUM_THREADS: '4'
+    volumes:
+    - ./config/voice.yaml:/config/voice.yaml:ro
+    - ./data/voice-models:/models:ro
+    - ./data/voice-bench:/bench:ro
+    mem_limit: 1536m
+    pids_limit: 64
+    networks:
+      net_voice: {}
   egress-proxy:
     read_only: true
     cap_drop:
@@ -121,6 +193,35 @@ services:
       options:
         max-size: 10m
         max-file: '3'
+    restart: unless-stopped
+  agent-caretaker:
+    build:
+      context: .
+      dockerfile: agents/caretaker/Dockerfile
+      args:
+        AGENT: caretaker
+    image: alfred/agent-caretaker:latest
+    user: 10001:10001
+    read_only: true
+    cap_drop:
+    - ALL
+    security_opt:
+    - no-new-privileges:true
+    tmpfs:
+    - /tmp:size=16m
+    mem_limit: 64m
+    pids_limit: 64
+    env_file:
+    - path: agents/caretaker/.env
+      required: false
+    - path: data/runtime/agents/caretaker.env
+      required: true
+    environment:
+      AGENT_NAME: caretaker
+      ALFRED_GATEWAY_URL: http://alfred:8200
+    networks:
+      net_caretaker: {}
+    logging: *id001
     restart: unless-stopped
   agent-echo:
     build:
@@ -290,6 +391,10 @@ volumes:
 networks:
   net_alfred: {}
   net_egress: {}
+  net_voice:
+    internal: true
+  net_docker:
+    internal: true
   net_briefing:
     internal: true
     ipam:
@@ -297,6 +402,13 @@ networks:
       - subnet: 10.231.6.0/24
     labels:
       alfred.agent: briefing
+  net_caretaker:
+    internal: true
+    ipam:
+      config:
+      - subnet: 10.231.7.0/24
+    labels:
+      alfred.agent: caretaker
   net_echo:
     internal: true
     ipam:

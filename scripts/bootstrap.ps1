@@ -5,11 +5,14 @@
 .DESCRIPTION
   Idempotent; safe to re-run. It:
     1. checks for Docker Desktop (running), Python 3.11+ and Git;
-    2. creates .venv and installs the host tooling (tools/requirements.txt);
-    3. creates .env from .env.example if missing, generating STATUS_PAGE_TOKEN,
+    2. creates .venv and installs the host tooling (tools/requirements.txt) and
+       the native voice listener's libraries (voice/requirements-native.txt);
+    3. creates .env from .env.example if missing, generating STATUS_PAGE_TOKEN
+       and VOICE_API_TOKEN,
        and reports (by NAME only, never value) any settings still to fill in;
     4. creates config/owner.yaml from the example if missing;
-    5. runs tools/gen_compose.py and `docker compose up -d --build`;
+    5. downloads and checksums the voice models (tools/voice_models.py), runs
+       tools/gen_compose.py and `docker compose up -d --build`;
     6. waits for the orchestrator health check.
   It never prints secret values.
 
@@ -40,14 +43,16 @@ if ($LASTEXITCODE -ne 0) { Fail 'Docker Desktop is not running. Start it (WSL2 b
 Write-Step 'Preparing .venv'
 if (-not (Test-Path .venv)) { & python -m venv .venv }
 $Py = Join-Path $Root '.venv\Scripts\python.exe'
-& $Py -m pip install --quiet --disable-pip-version-check -r tools\requirements.txt
+& $Py -m pip install --quiet --disable-pip-version-check -r tools\requirements.txt -r voice\requirements-native.txt
 if ($LASTEXITCODE -ne 0) { Fail 'pip install failed' }
 
 # ---- 3. .env ----------------------------------------------------------------
 if (-not (Test-Path .env)) {
     Write-Step 'Creating .env from .env.example'
     $token = & $Py -c "import secrets; print(secrets.token_urlsafe(32))"
-    (Get-Content .env.example -Raw) -replace 'STATUS_PAGE_TOKEN=.*', "STATUS_PAGE_TOKEN=$token" |
+    $voiceToken = & $Py -c "import secrets; print(secrets.token_urlsafe(32))"
+    (Get-Content .env.example -Raw) -replace 'STATUS_PAGE_TOKEN=.*', "STATUS_PAGE_TOKEN=$token" `
+        -replace 'VOICE_API_TOKEN=.*', "VOICE_API_TOKEN=$voiceToken" |
         Set-Content .env -NoNewline -Encoding utf8
 }
 $envMap = @{}
@@ -69,7 +74,12 @@ if (-not (Test-Path config\owner.yaml)) {
     Copy-Item config\owner.example.yaml config\owner.yaml
 }
 
-# ---- 5. Generate + start ----------------------------------------------------
+# ---- 5. Voice models, generate + start --------------------------------------
+Write-Step 'Downloading voice models (first run: about 900 MB; checksums verified)'
+New-Item -ItemType Directory -Force data\voice-bench | Out-Null
+& $Py tools\voice_models.py
+if ($LASTEXITCODE -ne 0) { Fail 'voice model download or checksum failed' }
+
 Write-Step 'Generating docker-compose.yml from agent manifests'
 & $Py tools\gen_compose.py
 if ($LASTEXITCODE -ne 0) { Fail 'gen_compose.py failed' }

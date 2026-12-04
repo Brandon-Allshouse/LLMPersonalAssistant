@@ -1,0 +1,23 @@
+# Voice model checksums, written by tools/voice_models.py on first download. Commit it.
+sha256:
+  piper/en_GB-alan-medium.onnx: 149984ff0aedb53d9d5a0051f5ce5d0532bca5237d7a8f16ec624d4d98904dd1
+  piper/en_GB-alan-medium.onnx.json: 7031e69a78c5341023de991664157704abc5c2e1e8068cdf0e91c7338fcfe685
+  piper/en_GB-northern_english_male-medium.onnx: 41199d55776c142c151e018cf77bea80ca5f01b7b834f81cd781df5b751bf2fb
+  piper/en_GB-northern_english_male-medium.onnx.json: 0159d481609238e47e31114496d004b86d7b49d1f95a81adfb6e5ff758d99013
+  piper/en_GB-semaine-medium.onnx: d6dab6f3b92db43ea3f78c7f20dc8eadb47a1f15d8a1c9d451cf3ccd201a2f66
+  piper/en_GB-semaine-medium.onnx.json: 6425dcb878684043b77d772b173ae006d86a583b110303edda48b8438ecee5ee
+  piper/en_GB-vctk-medium.onnx: fc3d92d266b1a6c03af2a38215e0eee430ca7fb360f641d7c3dcb17c7670c0f3
+  piper/en_GB-vctk-medium.onnx.json: 8cc5a7678bf893c35cb6fde5d0812fb7e2b63e1eef54db250afd525277471f2d
+  wakeword/alfred.onnx: 6b67237ff9da3bf00cb443438503ef842655263b62323f7da48e3f7c2e81940e
+  wakeword/embedding_model.onnx: 70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f
+  wakeword/hey_jarvis_v0.1.onnx: 94a13cfe60075b132f6a472e7e462e8123ee70861bc3fb58434a73712ee0d2cb
+  wakeword/melspectrogram.onnx: ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f
+  wakeword/silero_vad.onnx: a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28
+  whisper/base.en/config.json: f3bc3821e9fc76a27bae538e11ae5b677dcdd352b4600429ce7951d398569aeb
+  whisper/base.en/model.bin: 2a166925539a16005f14ff328359f9b9adb9dc4fb631bb3b227526862e93e2ef
+  whisper/base.en/tokenizer.json: 929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df
+  whisper/base.en/vocabulary.txt: ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf
+  whisper/small.en/config.json: 666a9605530ac1f61fa8177f3702b4dacec9966749e42610839fcc32661d5fae
+  whisper/small.en/model.bin: 62b2a45b05ee59acb4a5341b33ee35e041395d378d418a18acfe4c9e768ee37a
+  whisper/small.en/tokenizer.json: 929c5252409436dce1b38a75d1abbcb5e132d170d8e324e4e04ed915fa2d22df
+  whisper/small.en/vocabulary.txt: ff77588746d3a2595d32ab5b69ffd7b95ce2441ac57533cb66fc3eb575a115cf

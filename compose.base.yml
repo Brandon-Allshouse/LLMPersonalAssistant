@@ -1,6 +1,7 @@
-# Hand-written core services: orchestrator and egress proxy (voice + status
-# page join in later phases). tools/gen_compose.py merges this file with every
-# agent manifest and writes docker-compose.yml. Edit THIS file, never that one.
+# Hand-written core services: orchestrator (which also serves the status page),
+# egress proxy, Docker proxy and the voice (speech) container. tools/gen_compose.py
+# merges this file with every agent manifest and writes docker-compose.yml.
+# Edit THIS file, never that one.
 
 name: alfred
 
@@ -38,6 +39,51 @@ services:
     pids_limit: 128
     networks:
       net_alfred: {}
+      net_voice: { aliases: [alfred] }
+      net_docker: {}
+
+  # The ONLY holder of the Docker socket. Four fixed operations (list Alfred's
+  # containers, disk use, restart one of Alfred's services, prune dangling
+  # images); nothing is passed through. Reachable only by the orchestrator.
+  docker-proxy:
+    <<: *hardening
+    build: { context: ., dockerfile: dockerproxy/Dockerfile }
+    image: alfred/docker-proxy:latest
+    user: "10001"
+    group_add: ["${DOCKER_GID:-0}"]   # the socket's group: 0 on Docker Desktop, "docker" on the Pi
+    env_file:
+      - { path: data/runtime/docker-proxy.env, required: true }
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    mem_limit: 96m
+    pids_limit: 32
+    networks:
+      net_docker: {}
+
+  # Speech-to-text + Piper TTS. No internet, no microphone, no ports: only the
+  # orchestrator can reach it (net_voice), and only with the generated token.
+  # On the laptop the mic and speakers are handled by the native listener
+  # (python -m voice.main); on the Pi this container also gets /dev/snd.
+  voice:
+    <<: *hardening
+    build: { context: ., dockerfile: voice/Dockerfile }
+    image: alfred/voice:latest
+    user: "10001"
+    env_file:
+      - { path: data/runtime/voice.env, required: true }
+    environment:
+      STT_BACKEND: ${STT_BACKEND:-local}
+      VOICE_CONFIG: /config/voice.yaml
+      VOICE_MODELS_DIR: /models
+      OMP_NUM_THREADS: "4"
+    volumes:
+      - ./config/voice.yaml:/config/voice.yaml:ro
+      - ./data/voice-models:/models:ro
+      - ./data/voice-bench:/bench:ro
+    mem_limit: 1536m          # small.en + a Piper voice; base.en alone needs about half
+    pids_limit: 64
+    networks:
+      net_voice: {}
 
   egress-proxy:
     <<: *hardening
@@ -59,3 +105,7 @@ networks:
   net_alfred: {}
   # Proxy's upstream network: the proxy is the only agent-facing thing with internet.
   net_egress: {}
+  # Orchestrator <-> voice container only. No internet.
+  net_voice: { internal: true }
+  # Orchestrator <-> Docker proxy only. No internet.
+  net_docker: { internal: true }

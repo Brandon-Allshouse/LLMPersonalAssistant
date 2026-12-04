@@ -38,6 +38,16 @@ class AuditLog:
                          (time.time(), kind, actor, text))
         log.info("audit", extra={"kind": kind, "actor": actor, "detail": text})
 
+    def last_task_times(self) -> dict[str, float]:
+        """Each actor's most recent task (manual or scheduled), for the status page's "last run"."""
+        rows = self._db.query("SELECT actor, MAX(ts) AS ts FROM audit"
+                              " WHERE kind IN ('task', 'scheduled_task', 'task_failed') GROUP BY actor")
+        return {r["actor"]: r["ts"] for r in rows}
+
+    def actors(self) -> list[str]:
+        """Every actor that appears in the log (for the status page filter)."""
+        return [r["actor"] for r in self._db.query("SELECT DISTINCT actor FROM audit ORDER BY actor")]
+
     def recent(self, limit: int = 50, actor: str | None = None) -> list[dict[str, Any]]:
         """Most recent entries first, optionally for one actor."""
         if actor:

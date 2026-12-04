@@ -17,6 +17,10 @@ Outputs (committed, no secrets):
 Outputs (git-ignored, under data/runtime/):
     orchestrator/registry.json            what Alfred discovers agents from
     orchestrator/tokens.json              per-agent task secret + gateway token
+    orchestrator/voice.json               token Alfred uses to call the voice container
+    voice.env                             the same token, for the voice container
+    orchestrator/docker.json              token Alfred uses to call the Docker proxy
+    docker-proxy.env                      the same token, for the Docker proxy
     agents/<name>.env                     that agent's own two tokens only
 
 Isolation produced for every agent (spec section 5):
@@ -234,6 +238,29 @@ def ensure_tokens(names: list[str], path: Path) -> dict[str, dict[str, str]]:
     return tokens
 
 
+def ensure_service_token(path: Path, key: str) -> str:
+    """A bearer token for one core service, read from ``path`` under ``key``, created once and then kept."""
+    if path.exists():
+        token = json.loads(path.read_text(encoding="utf-8")).get(key, "")
+        if len(token) >= 24:
+            return token
+    return secrets.token_urlsafe(32)
+
+
+def ensure_voice_token(path: Path) -> str:
+    """The orchestrator -> voice container bearer token."""
+    return ensure_service_token(path, "voice_service_token")
+
+
+def write_service_tokens(orch_dir: Path, runtime_dir: Path) -> None:
+    """Tokens for the voice container and the Docker proxy: one copy for Alfred, one env file per service."""
+    for name, key, env_key in (("voice", "voice_service_token", "VOICE_SERVICE_TOKEN"),
+                               ("docker", "docker_proxy_token", "DOCKER_PROXY_TOKEN")):
+        token = ensure_service_token(orch_dir / f"{name}.json", key)
+        _write(orch_dir / f"{name}.json", json.dumps({key: token}, indent=2))
+        _write(runtime_dir / f"{'voice' if name == 'voice' else 'docker-proxy'}.env", f"{env_key}={token}\n")
+
+
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
@@ -274,6 +301,7 @@ def generate(check: bool = False) -> int:
     tokens = ensure_tokens(names, orch_dir / "tokens.json")
     _write(orch_dir / "tokens.json", json.dumps(tokens, indent=2))
     _write(orch_dir / "registry.json", json.dumps(build_registry(manifests), indent=2))
+    write_service_tokens(orch_dir, RUNTIME_DIR)
     agent_env_dir = RUNTIME_DIR / "agents"
     agent_env_dir.mkdir(parents=True, exist_ok=True)
     for stale_env in agent_env_dir.glob("*.env"):

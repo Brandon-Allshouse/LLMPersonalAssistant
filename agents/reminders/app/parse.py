@@ -25,8 +25,8 @@ _COMPLEX = re.compile(r"\b(every|each|daily|weekly|monthly|yearly|weekdays?|befo
 
 
 def clean_text(text: str) -> str:
-    """Strip 'remind me to', trailing punctuation, and capitalise."""
-    t = _LEAD.sub("", text).strip().rstrip(".!?")
+    """Strip 'remind me to', stray punctuation at either end ("in 5 minutes: X"), and capitalise."""
+    t = _LEAD.sub("", text.strip(" \t:;,-")).strip(" \t:;,-").rstrip(".!?")
     return (t[:1].upper() + t[1:])[:300] if t else ""
 
 

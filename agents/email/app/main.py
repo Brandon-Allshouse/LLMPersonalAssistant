@@ -1,4 +1,8 @@
-"""email agent: read-only inbox triage.
+"""email agent: read-only inbox triage and search.
+
+``search`` (owner asks "anything from American Express?"): IMAP SEARCH by sender
+or subject over the last N days, headers of the newest 10 fetched with
+BODY.PEEK. No model call; only sender, subject and date leave the container.
 
 One ``check``:
 1. EXAMINE the inbox (read-only) and find messages newer than the last UID
@@ -22,6 +26,7 @@ import json
 import os
 import re
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from alfred_agent import Agent, GatewayError, TaskRequest, TaskResult, TaskStatus, setup_logging
 
@@ -199,6 +204,95 @@ async def check(req: TaskRequest) -> TaskResult:
     urgent = sum(1 for e in kept if e["category"] == "urgent")
     speak = f"{len(mails)} new emails, {urgent} urgent." if mails else "No new email."
     return TaskResult(result=result, speakable=speak, confidence=0.85)
+
+
+# --------------------------------------------------------------------------- search
+MAX_SEARCH_RESULTS = 10
+# Search words go inside an IMAP command, so only plain characters are accepted
+# (no quotes, backslashes, brackets or line breaks: nothing that could end the string).
+SEARCH_TERM = re.compile(r"^[A-Za-z0-9@.&'_ -]{2,64}$")
+
+
+def owner_today(tz_name: str | None) -> dt.date:
+    """Today's date in the owner's timezone (falls back to the container's clock)."""
+    try:
+        return dt.datetime.now(ZoneInfo(tz_name)).date() if tz_name else dt.date.today()
+    except (ZoneInfoNotFoundError, ValueError):
+        return dt.date.today()
+
+
+def search_criteria(query: str, days: int, today: dt.date | None = None) -> str:
+    """IMAP SEARCH criteria: sender OR subject contains ``query``, within the last ``days`` calendar days.
+
+    ``days=1`` means today only, ``days=7`` today and the six days before it.
+
+    Raises:
+        ValueError: If ``query`` has characters outside the safe set, or ``days`` is out of range.
+    """
+    q = " ".join(query.split())
+    if not SEARCH_TERM.fullmatch(q):
+        raise ValueError("search words may use letters, digits, spaces and @ . & ' _ - only (2-64 characters)")
+    if not 1 <= days <= 365:
+        raise ValueError("days must be 1-365")
+    since = ((today or dt.date.today()) - dt.timedelta(days=days - 1)).strftime("%d-%b-%Y")
+    return f'SINCE {since} OR FROM "{q}" SUBJECT "{q}"'
+
+
+@agent.tool("search_mail", description="Read-only: find messages by sender or subject; headers only.")
+async def search_mail(query: str, days: int, today: str) -> dict[str, Any]:
+    """Return {"total": int, "mails": [Mail]} for the newest matches (runs in a thread)."""
+    return await asyncio.to_thread(_search_blocking, query, days, today)
+
+
+def _search_blocking(query: str, days: int, today: str) -> dict[str, Any]:
+    """Blocking IMAP session; see :func:`search_mail`. Fetches headers only, with BODY.PEEK."""
+    criteria = search_criteria(query, days, dt.date.fromisoformat(today))
+    host, user, pw = _account()
+    proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+    conn = ReadOnlyIMAP(host, 993, proxy_url=proxy)
+    try:
+        conn.login(user, pw)
+        conn.open_inbox()
+        _, data = conn.uid("SEARCH", None, criteria)
+        uids = sorted(int(u) for u in (data[0] or b"").split())
+        newest = uids[-MAX_SEARCH_RESULTS:]
+        mails: list[Mail] = []
+        if newest:
+            _, d = conn.uid("FETCH", ",".join(map(str, newest)),
+                            "(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
+            got = _parse_fetch(d)
+            mails = [parse_message(u, got[u]["raw"], headers_only=True) for u in reversed(newest)
+                     if got.get(u, {}).get("raw")]
+        return {"total": len(uids), "mails": mails}
+    finally:
+        try:
+            conn.logout()
+        except (imaplib.IMAP4.error, OSError):
+            pass
+
+
+@agent.task("search")
+async def search(req: TaskRequest) -> TaskResult:
+    """Find mail by sender or subject ("anything from American Express?"). No model call."""
+    query = str(req.payload.get("query") or "").strip()
+    days = req.payload.get("days", 90)
+    days = days if isinstance(days, int) and 1 <= days <= 365 else 90
+    try:
+        _account()
+        search_criteria(query, days)
+    except (LookupError, ValueError) as exc:
+        return TaskResult(status=TaskStatus.NEEDS_CLARIFICATION, result={"question": str(exc)}, confidence=1.0)
+    try:
+        today = owner_today(req.context.owner.get("timezone")).isoformat()
+        found = await agent.tools.call("search_mail", {"query": query, "days": days, "today": today})
+    except imaplib.IMAP4.error as exc:
+        raise RuntimeError("IMAP error (check IMAP_USER / IMAP_APP_PASSWORD)") from exc
+    emails = [{"from": m.sender[:200], "subject": m.subject[:300], "date": m.date[:40]} for m in found["mails"]]
+    result = {"kind": "search", "query": query[:64], "days": days, "total": found["total"], "emails": emails}
+    period = "today" if days == 1 else f"in the last {days} days"
+    speak = (f"{found['total']} emails matching {query} {period}." if found["total"]
+             else f"No emails matching {query} {period}.")
+    return TaskResult(result=result, speakable=speak, confidence=0.95)
 
 
 app = agent.app

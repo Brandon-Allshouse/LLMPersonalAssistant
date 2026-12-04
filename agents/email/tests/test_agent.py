@@ -217,3 +217,48 @@ def test_host_must_be_in_manifest(mod, monkeypatch) -> None:
     monkeypatch.setenv("IMAP_HOST", "imap.evil.test")
     r = _check(mod)
     assert r["status"] == "needs_clarification" and "egress" in r["result"]["question"]
+
+
+# ---------------------------------------------------------------------------- search
+def _search(mod, payload: dict) -> dict:
+    body = {"task_id": "t2", "type": "search", "payload": payload}
+    return TestClient(mod.app).post("/task", json=body, headers=AUTH).json()
+
+
+def test_search_by_sender_no_model_headers_only(mod, monkeypatch) -> None:
+    monkeypatch.setattr(mod, "ReadOnlyIMAP", FakeIMAP)
+    calls = _fake_model(mod, monkeypatch, [])
+    r = _search(mod, {"query": "American Express", "days": 30})
+    assert r["status"] == "ok", r
+    res = r["result"]
+    assert res["kind"] == "search" and res["total"] == 4 and len(res["emails"]) == 4
+    assert set(res["emails"][0]) == {"from", "subject", "date"}, "headers only, never bodies"
+    assert calls == [], "search never calls the model"
+    log = FakeIMAP.instances[-1].log
+    search = [e for e in log if e[:2] == ("UID", "SEARCH")][0][-1]
+    assert 'OR FROM "American Express" SUBJECT "American Express"' in search and search.startswith("SINCE ")
+    fetches = [e[3] for e in log if e[:2] == ("UID", "FETCH")]
+    assert fetches == ["(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"]
+
+
+@pytest.mark.parametrize("query", ['amex" OR ALL', "x\r\nA1 STORE 1 +FLAGS (Deleted)", "a", "(amex)", "x" * 65])
+def test_search_rejects_unsafe_terms(mod, monkeypatch, query: str) -> None:
+    monkeypatch.setattr(mod, "ReadOnlyIMAP", FakeIMAP)
+    FakeIMAP.instances.clear()
+    r = _search(mod, {"query": query})
+    assert r["status"] == "needs_clarification" and FakeIMAP.instances == [], "nothing sent to the server"
+
+
+def test_search_criteria_days(mod) -> None:
+    import datetime as dt
+    assert mod.search_criteria("amex", 1, dt.date(2026, 12, 3)).startswith("SINCE 03-Dec-2026 "), "1 = today only"
+    assert mod.search_criteria("amex", 30, dt.date(2026, 12, 3)).startswith("SINCE 04-Nov-2026 ")
+    with pytest.raises(ValueError):
+        mod.search_criteria("amex", 400)
+
+
+def test_owner_today_uses_timezone(mod) -> None:
+    import datetime as dt
+    from zoneinfo import ZoneInfo
+    assert mod.owner_today("Pacific/Kiritimati") == dt.datetime.now(ZoneInfo("Pacific/Kiritimati")).date()
+    assert mod.owner_today("Not/AZone") == dt.date.today() and mod.owner_today(None) == dt.date.today()

@@ -19,8 +19,10 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 4 | Recipes + shopping list, food preferences, approval buttons | ✅ done |
 | 5 | Email (read-only): triage, packages, bills, urgent alerts | ✅ done |
 | 6 | Briefing: weather, schedule, email, packages, bills, headlines, plan | ✅ done |
-| 7 | Voice on the laptop (wake word, speech-to-text, Piper) | next |
-| 8–11 | Status page + caretaker, hardening, Pi | planned |
+| 7 | Voice: "Hey Alfred" on the laptop, speech-to-text, Piper voice, Discord voice messages | ✅ done |
+| 8 | Status page, caretaker (machine + container health, approved fixes), Docker proxy | ✅ done |
+| 9 | Hardening (gitleaks, pip-audit, bandit, injection tests) | next |
+| 10–11 | Move to the Pi, optional voice channel | planned |
 
 ## Architecture
 
@@ -49,6 +51,12 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
   pid limits, capped logs, no Docker socket and no host mounts.
 * Alfred's owner-facing API (port 8100) is published to **127.0.0.1 only**, needs `STATUS_PAGE_TOKEN`, and refuses
   any request from an agent subnet.
+* The **voice container** (speech-to-text + text-to-speech) sits on its own internal network `net_voice`, shared
+  only with Alfred, with no internet and a generated token. Agents can't even resolve its name.
+* **Only the Docker proxy holds the Docker socket.** It offers four fixed operations (list Alfred's containers,
+  disk use, restart one of Alfred's services, prune dangling images and unused build cache) and passes nothing else
+  through. It's on `net_docker` with Alfred only, needs a generated token, and refuses to restart the orchestrator
+  or itself. The caretaker agent has no Docker access at all: Alfred reads container status and passes it in.
 
 ## Quick start (Windows laptop, `PROFILE=dev`)
 
@@ -82,10 +90,10 @@ curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/ag
 - [ ] Email: a Gmail address + **app password** (Google Account → Security → App passwords) in `agents/email/.env`.
 - [ ] Optional: a secret calendar ICS URL (Phase 6).
 - [ ] `config/owner.yaml`: name, `address_as: "Master Brandon"`, timezone, **location**, RSS feeds, default servings, food preferences.
-- [ ] USB microphone (and laptop speakers for `dev`).
+- [ ] A microphone (the laptop's built-in mic array works for `dev`; a USB mic for the Pi) and laptop speakers.
 - [ ] Windows: Docker Desktop with WSL2, Python 3.11+, Git.
 - [ ] Pi: Tailscale, for remote access to the status page.
-- [ ] Optional: a cloud speech-to-text API key.
+- [ ] Optional: a cloud speech-to-text API key. Not needed: local Whisper meets the latency target (see Voice).
 
 **Secrets:** `.env`, `agents/*/.env`, `config/owner.yaml` and everything in `data/` are git-ignored. Keep copies of
 your `.env` files in a password manager. Only `.env.example` files, which hold placeholders, are committed.
@@ -133,12 +141,93 @@ Slash commands (in the DM): `/brief`, `/status`, `/cost`, `/agents`, `/weather`,
 * **Weather:** "will it rain today?", "what should I wear?", "forecast for the week". Uses the location in
   `config/owner.yaml`.
 
+## Voice
+
+Alfred **never speaks unprompted** (spec section 3). Speech is produced only while answering one of your own
+requests; this is enforced in code (`orchestrator/app/speech.py`). The scheduler (reminders, email alerts, the morning
+text) runs outside any request and can't make a sound, and a test checks it.
+
+| You ask by... | You get |
+|---|---|
+| "Hey Alfred, ..." at the laptop | the answer through the laptop speakers, plus "🎙 Heard: ..." and the reply text in Discord |
+| a Discord **voice message** | "🎙 Heard: ...", the reply text, and a voice-message reply |
+| a Discord text message | text only, unless you add "say it" ("what's the weather, and say it"), or send "say it" afterwards |
+
+`AUDIO_OUTPUT` in `.env` picks where "Hey Alfred" replies are spoken: `local` (laptop speakers, the dev default),
+`discord` (a voice message; the Pi default) or `both`. With no speaker attached, Discord is used.
+
+**One-time setup on the laptop:**
+
+```powershell
+.venv\Scripts\pip install -r voice\requirements-native.txt   # wake word, mic and speaker libraries
+.venv\Scripts\python tools\voice_models.py                     # ~900 MB into data\voice-models, checksummed
+.venv\Scripts\python tools\gen_compose.py                      # creates the voice container's token
+docker compose up -d --build                                     # starts the voice container
+```
+
+Then add `VOICE_API_TOKEN` to `.env` (a random string, different from `STATUS_PAGE_TOKEN`) and start listening:
+
+```powershell
+.venv\Scripts\python -m voice.main              # say "Hey Alfred, what's the weather?"
+.venv\Scripts\python -m voice.main --test-mic   # mic level, speech and wake-word scores, for tuning
+```
+
+How it works: the **listener** (`voice/main.py`, native Windows, because Docker Desktop can't reach the mic) runs
+an openWakeWord "Alfred" model locally (a community model from
+[home-assistant-wakewords-collection](https://github.com/fwartner/home-assistant-wakewords-collection), checksummed
+like the rest; it answers to "Alfred" and "Hey Alfred"). **No audio leaves the program until the wake word fires.**
+It then chimes quietly and records until you stop talking (Silero VAD, at most 15 s). You can say it all in one
+breath: what you say during the chime is kept. A quiet laptop mic is boosted automatically, judged from how loud the
+wake word was (`wake.max_gain`). The clip goes to Alfred on
+`127.0.0.1`. Alfred has the **voice container** transcribe it (faster-whisper `base.en`, int8, on the CPU), answers,
+and has Piper speak the reply. Tuning lives in `config/voice.yaml` (wake threshold, silence length, Whisper model,
+voice).
+
+**Choosing the voice:** `docker compose run --rm --no-deps -v ./data/voice-samples:/out voice python -m voice.samples`
+writes the same sentence in each British male voice to `data/voice-samples/`. Put your pick in `config/voice.yaml`
+(`tts.voice`, plus `tts.speaker` for multi-speaker voices), then `docker compose restart voice`.
+
+**Speech-to-text benchmark** (spec section 11): `docker compose run --rm --no-deps voice python -m voice.bench`.
+On this laptop, on synthetic phrases: `base.en` takes ~0.46 s per command, `small.en` ~1.2 s, with the same
+accuracy, so `base.en` is the default. For a real test with your own voice and mic, record the phrases first
+with `.venv\Scripts\python -m voice.main --record-bench` (saved, git-ignored, in `data/voice-bench/`), then rerun the
+benchmark. A cloud backend isn't wired up: it would send audio off the machine and cost money for no speed gain.
+
 Without Discord, the local API works too:
 
 ```powershell
 curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" -H "Content-Type: application/json" `
      -d '{"text":"Good evening, Alfred"}' http://127.0.0.1:8100/api/ask
 ```
+
+## Status page and caretaker
+
+**Status page:** open <http://127.0.0.1:8100/status> and sign in with the `STATUS_PAGE_TOKEN` from your `.env`
+(a cookie keeps you signed in for 30 days). It refreshes every 30 seconds and works on a phone. It shows spending
+against the caps, machine health, each agent's state, last run and cost today, every container, pending approvals,
+upcoming reminders, the shopping list and the recent audit log (filter by agent). It's **read-only**: approvals
+happen in Discord. Security: localhost-only in dev (Tailscale on the Pi, never port-forwarded), no JavaScript, a
+strict Content-Security-Policy, autoescaped output, rate-limited login, and the cookie holds an HMAC, never the token.
+
+**Caretaker** (every 15 minutes, no model calls, so free):
+
+| Check | Warning | Critical |
+|---|---|---|
+| A container stopped, restarting or unhealthy | | ✅ (proposes a restart) |
+| Disk | > 80% | > 90% |
+| Memory | > 90% | > 95% |
+| Temperature (Pi only) | > 75°C | > 80°C |
+| Throttling / under-voltage (Pi only) | since boot | now |
+| Load | > 2 × CPUs | |
+| Docker space that could be freed | ≥ 5 GB (proposes a clean-up) | |
+
+Critical problems arrive at once as a **silent Discord text** (never audio), at most once every 6 hours per problem.
+Warnings appear in the briefing and on the status page. Fixes arrive as an approval card: nothing happens until you
+tap ✅, and Alfred then acts through the Docker proxy. On the laptop the numbers describe Docker Desktop's VM (its
+disk is where images and build cache live). Temperature and throttling are skipped until it runs on the Pi. OS
+updates and reboots are never automated; the caretaker just tells you.
+
+Ask any time: "how's the system?"
 
 ## Cost
 
@@ -159,7 +248,8 @@ Model calls go through Alfred's LLM gateway, which is tuned to be cheap:
 * **Plain code before models:** the weather agent never calls a model, and "in N minutes/hours" reminders are
   parsed by rules. Only harder phrasings ("every Sunday at 5") use one small structured-output call.
 
-A typical exchange costs about $0.0001–0.0003. `/cost` shows usage per agent for today and this month.
+A typical exchange costs about $0.0001–0.0003, and a spoken request about $0.0006 (speech-to-text and
+text-to-speech run locally and cost nothing). `/cost` shows usage per agent for today and this month.
 
 ## Adding an agent
 
@@ -185,15 +275,19 @@ generated. Edit `compose.base.yml` or the manifests instead. `python tools/gen_c
 ## Repository layout
 
 ```
-compose.base.yml        hand-written core services (orchestrator, egress proxy)
+compose.base.yml        hand-written core services (orchestrator, egress proxy, Docker proxy, voice)
 docker-compose.yml      GENERATED: base + one service and network per agent
-config/                 models.yaml, budget.yaml, owner.example.yaml, subnets.lock.yaml
+config/                 models.yaml, budget.yaml, owner.example.yaml, voice.yaml, subnets.lock.yaml,
+                        voice-models.lock.yaml (model checksums)
 sdk/alfred_agent/       shared agent library: HTTP server, auth, manifest, tools, gateway client, logging
 orchestrator/           Alfred: app/ (registry, API, later Discord, gateway, scheduler...) + skill.md
 egress-proxy/           Squid image, base policy (squid.conf), generated/rules.conf
 agents/_template/       what new_agent.py copies
 agents/echo/            Phase 1 sample agent
-tools/                  new_agent.py, gen_compose.py, isolation_test.py
+voice/                  speech server (voice container) + native listener (wake word, mic, speakers)
+dockerproxy/            the only holder of the Docker socket: four fixed operations
+orchestrator/app/templates/  status page (Jinja2, autoescaped)
+tools/                  new_agent.py, gen_compose.py, isolation_test.py, voice_models.py
 scripts/                bootstrap.ps1 (Windows); bootstrap.sh and backup.sh arrive with Phase 10
 tests/                  host-side pytest suite
 data/                   git-ignored runtime state: generated tokens (data/runtime), voice models, logs
@@ -215,6 +309,8 @@ docker compose logs -f orchestrator
 
 1. Flash Raspberry Pi OS (64-bit) and clone this repository.
 2. Copy your `.env`, `agents/*/.env` and `config/owner.yaml` from your password manager.
-3. Set `PROFILE=pi` and `AUDIO_OUTPUT=discord` in `.env`.
+3. Set `PROFILE=pi` and `AUDIO_OUTPUT=discord` in `.env`, set `DOCKER_GID` to the docker group's ID
+   (`stat -c %g /var/run/docker.sock`), and run `python3 tools/voice_models.py` (checksums are verified against the
+   committed lock).
 4. Run `scripts/bootstrap.sh`. It installs Docker, log caps, the timezone, unattended upgrades and Tailscale, then runs
    the one-time Claude login inside the orchestrator container.

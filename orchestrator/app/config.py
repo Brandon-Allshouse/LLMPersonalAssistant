@@ -32,6 +32,10 @@ class Settings:
         anthropic_api_key: API key, or empty (model calls then fail politely).
         discord_token: Bot token, or empty (Discord is then skipped).
         owner_discord_id: The only Discord user Alfred serves (0 = unset).
+        voice_api_token: Bearer token the native voice listener uses for ``/api/voice`` only.
+        audio_output: Where mic replies are spoken: ``local``, ``discord`` or ``both``.
+        voice_url: The voice container's address on ``net_voice``.
+        docker_url: The Docker proxy's address on ``net_docker``.
 
     Secrets are excluded from ``repr`` so they can never end up in a log line.
     """
@@ -48,6 +52,10 @@ class Settings:
     anthropic_api_key: str = field(default="", repr=False)
     discord_token: str = field(default="", repr=False)
     owner_discord_id: int = 0
+    voice_api_token: str = field(default="", repr=False)
+    audio_output: str = "local"
+    voice_url: str = "http://voice:8300"
+    docker_url: str = "http://docker-proxy:8400"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -72,6 +80,14 @@ class Settings:
         discord_token = os.environ.get("DISCORD_BOT_TOKEN", "")
         if discord_token.startswith("replace-with"):
             discord_token = ""
+        audio_output = os.environ.get("AUDIO_OUTPUT", "local" if profile == "dev" else "discord")
+        if audio_output not in {"local", "discord", "both"}:
+            raise RuntimeError("AUDIO_OUTPUT must be local, discord or both")
+        voice_token = os.environ.get("VOICE_API_TOKEN", "")
+        if voice_token.startswith("replace-with"):
+            voice_token = ""        # placeholder: /api/voice stays closed
+        if voice_token and (len(voice_token) < 24 or voice_token == token):
+            raise RuntimeError("VOICE_API_TOKEN must be 24+ random characters, different from STATUS_PAGE_TOKEN")
         return cls(
             profile=profile,
             config_dir=Path(os.environ.get("ALFRED_CONFIG_DIR", "/config")),
@@ -85,6 +101,9 @@ class Settings:
             anthropic_api_key=os.environ.get("ANTHROPIC_API_KEY", ""),
             discord_token=discord_token,
             owner_discord_id=int(owner_id),
+            voice_api_token=voice_token,
+            audio_output=audio_output,
+            voice_url=os.environ.get("ALFRED_VOICE_URL", "http://voice:8300"),
         )
 
 

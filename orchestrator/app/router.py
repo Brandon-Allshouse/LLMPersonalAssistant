@@ -72,7 +72,8 @@ _PREFERENCE_TOOLS = [
 _EMAIL_TOOLS = [
     {"name": "email_digest",
      "description": "Summaries of email already checked (no new fetch): urgent, needs_reply, packages, bills, fyi. "
-                    "Use for 'any important email?'. To look for brand-new mail, use the email agent's check task.",
+                    "Use for 'any important email?'. To look for brand-new mail, use the email agent's check task; "
+                    "to find mail from a sender or about a subject, its search task.",
      "input_schema": {"type": "object", "properties": {"hours": {"type": "integer", "description": "Default 24."}}}},
 ]
 _BRIEFING_TOOLS = [
@@ -149,13 +150,19 @@ class Alfred:
 
     def __init__(self, gateway: LLMGateway, registry: AgentRegistry, db: Database, audit: AuditLog,
                  owner: dict[str, Any], persona_template: str, tier: str = "small",
-                 history_turns: int = 6, history_window_s: int = 3 * 3600,
+                 history_turns: int = 6, history_window_s: int = 30 * 60,
                  reminders: ReminderStore | None = None, prefs: PreferenceStore | None = None,
                  shopping: ShoppingList | None = None, approvals: Approvals | None = None,
                  inbox: InboxStore | None = None, notify: Callable[[str], Awaitable[None]] | None = None) -> None:
         self.inbox = inbox
         self._notify = notify
         self.briefing: Any = None  # set by main once built (it needs this object)
+        self.health: Any = None    # HealthStore, set by main (caretaker results)
+        # Live data Alfred adds to an agent's context.upstream before each task
+        # (e.g. container status for the caretaker, fetched via the Docker proxy).
+        self.upstream_providers: dict[str, Callable[[], Awaitable[dict[str, Any]]]] = {}
+        # Delivers cards (approval buttons) produced by scheduled tasks, which have no reply to attach to.
+        self.card_sender: Callable[[Card], Awaitable[None]] | None = None
         self._gateway = gateway
         self._registry = registry
         self._db = db
@@ -303,8 +310,12 @@ class Alfred:
         saved = self._db.get(state_key)
         if saved:
             payload = {**payload, "state": json.loads(saved)}
+        ctx = self.task_context(agent)
+        provider = self.upstream_providers.get(agent)
+        if provider is not None:
+            ctx.upstream.update(await provider())
         try:
-            resp = await self._registry.dispatch(agent, task_type, payload, self.task_context(agent))
+            resp = await self._registry.dispatch(agent, task_type, payload, ctx)
         except DispatchError as exc:
             self._audit.record("task_failed", agent, type=task_type, error=str(exc))
             return f"The {agent} agent could not do that: {exc}", True
@@ -315,8 +326,14 @@ class Alfred:
 
     async def run_scheduled(self, agent: str, task_type: str, payload: dict[str, Any] | None = None) -> None:
         """Run a manifest ``schedule`` entry (called by the scheduler). Results only ever produce text alerts."""
-        out, is_error = await self._run_agent(agent, {"task_type": task_type, "payload": payload or {}}, cards=[])
+        cards: list[Card] = []
+        out, is_error = await self._run_agent(agent, {"task_type": task_type, "payload": payload or {}}, cards=cards)
         self._audit.record("scheduled_task", agent, type=task_type, ok=not is_error)
+        for card in cards:   # e.g. a caretaker approval request: delivered as a text with buttons
+            if self.card_sender is not None:
+                await self.card_sender(card)
+            elif self._notify is not None:
+                await self._notify(card.text)
 
     async def _post_process(self, agent: str, task_type: str, resp: TaskResponse, cards: list[Card]) -> tuple[str, bool]:
         """Turn an agent response into the tool result the model sees, acting on Alfred's side as needed."""
@@ -360,10 +377,21 @@ class Alfred:
                                              "summary": e["summary"], "package": e["package"], "bill": e["bill"]}
                                             for e in new][:20]}
 
+        if agent == "caretaker" and task_type == "check" and ok and self.health is not None:
+            for finding in self.health.save(resp.result):
+                if self._notify:
+                    await self._notify(f"🛠 **System:** {finding['text']}")  # silent text; never audio
+
         if resp.proposed_action is not None:
             if self.approvals is None:
                 return "Actions are not available.", True
             pa = resp.proposed_action
+            existing = self.approvals.find_pending(pa.action, pa.params)
+            if existing is not None:
+                # Already asked (e.g. by the previous 15-minute check): don't ask again.
+                body["alfred"] = {"awaiting_owner_approval": True, "approval_id": existing.id,
+                                  "instruction": "This was already sent to the owner for approval earlier."}
+                return json.dumps(body, ensure_ascii=False), False
             try:
                 ap = self.approvals.create(pa.action, pa.params, pa.reason, agent)
             except ActionError as exc:

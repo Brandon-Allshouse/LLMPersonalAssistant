@@ -1,0 +1,169 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "caretaker check result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "machine",
+    "containers",
+    "docker_reclaimable_gb",
+    "findings"
+  ],
+  "properties": {
+    "machine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mem_total_mb",
+        "mem_used_pct",
+        "load1",
+        "cpus",
+        "uptime_h",
+        "disk_total_gb",
+        "disk_used_pct",
+        "temp_c",
+        "throttled"
+      ],
+      "properties": {
+        "mem_total_mb": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "mem_used_pct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "load1": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "cpus": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "uptime_h": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "disk_total_gb": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "disk_used_pct": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "temp_c": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "throttled": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      }
+    },
+    "containers": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "total",
+            "running",
+            "problems"
+          ],
+          "properties": {
+            "total": {
+              "type": "integer"
+            },
+            "running": {
+              "type": "integer"
+            },
+            "problems": {
+              "type": "array",
+              "maxItems": 50,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "service",
+                  "state",
+                  "health"
+                ],
+                "properties": {
+                  "service": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9][a-z0-9_-]{0,40}$"
+                  },
+                  "state": {
+                    "type": "string",
+                    "maxLength": 20
+                  },
+                  "health": {
+                    "type": "string",
+                    "maxLength": 20
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "docker_reclaimable_gb": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "maxItems": 60,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "level",
+          "text"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "level": {
+            "enum": [
+              "warning",
+              "critical"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "maxLength": 200
+          }
+        }
+      }
+    }
+  }
+}

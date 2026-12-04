@@ -3,9 +3,11 @@
 Components started here:
 
 * **Public API** (``ALFRED_PUBLIC_PORT``, 8100): health, agent list, manual
-  task dispatch; later the status page and voice endpoint. Published to
-  ``127.0.0.1`` only in dev. Every route except ``/health`` needs
-  ``STATUS_PAGE_TOKEN``, and requests from agent subnets are refused outright.
+  task dispatch, ``/api/voice`` for the native mic listener, and the private
+  status page at ``/status`` (see :mod:`app.status`). Published to
+  ``127.0.0.1`` only in dev. Every route except ``/health`` needs a token:
+  ``STATUS_PAGE_TOKEN``, or for ``/api/voice`` only, ``VOICE_API_TOKEN``.
+  Requests from agent subnets are refused outright.
 * **Gateway API** (``ALFRED_GATEWAY_PORT``, 8200): the LLM gateway, the only
   thing agents may call, authenticated with per-agent gateway tokens.
 * **Discord bot**: owner-only DMs and slash commands (skipped if no token).
@@ -15,7 +17,9 @@ Components started here:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
+import json
 import hmac
 import ipaddress
 import logging
@@ -44,13 +48,20 @@ from .approvals import Approvals
 from .inbox import InboxStore
 from .memory import PreferenceStore
 from .reminders import ReminderStore
+from .reminders import describe as describe_reminder
 from .router import Alfred
 from .shopping import ShoppingList
 from .scheduler import Scheduler
+from .docker_client import DockerClient, DockerUnavailable
+from .health import HealthStore
+from .status import build_status_router, make_gather
+from .speech import SpeechClient, speech_allowed
+from .voice import VoiceHandler
 
 log = logging.getLogger("alfred")
 
 HEALTH_INTERVAL_S = 30
+MAX_MIC_BYTES = 2 * 1024 * 1024   # 15 s of 16 kHz 16-bit mono is under 0.5 MB
 
 
 def _bearer(authorization: str | None) -> str:
@@ -92,9 +103,13 @@ class AskBody(BaseModel):
 
 
 def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred | None = None,
-                     tracker: UsageTracker | None = None, reminders: ReminderStore | None = None) -> FastAPI:
+                     tracker: UsageTracker | None = None, reminders: ReminderStore | None = None,
+                     voice: VoiceHandler | None = None, status_gather: Any = None,
+                     timezone: str = "UTC") -> FastAPI:
     """Build the owner-facing API. See module docstring for the security model."""
     app = FastAPI(title="alfred", docs_url=None, redoc_url=None, openapi_url=None)
+    if status_gather is not None:
+        app.include_router(build_status_router(settings.status_token, status_gather, timezone))
 
     @app.middleware("http")
     async def refuse_agent_networks(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -112,9 +127,30 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
         if not hmac.compare_digest(_bearer(authorization).encode(), settings.status_token.encode()):
             raise HTTPException(status_code=401, detail="unauthorized")
 
+    def require_voice(authorization: str | None = Header(default=None)) -> None:
+        # A separate token: the laptop listener can talk to Alfred, but can't read the API.
+        if not settings.voice_api_token or not hmac.compare_digest(
+                _bearer(authorization).encode(), settings.voice_api_token.encode()):
+            raise HTTPException(status_code=401, detail="unauthorized")
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         return {"status": "ok", "service": "alfred", "profile": settings.profile}
+
+    @app.post("/api/voice", dependencies=[Depends(require_voice)])
+    async def mic_request(request: Request, x_has_speaker: str = Header(default="1")) -> dict[str, Any]:
+        """One spoken request from the native listener: WAV in, text (and maybe WAV) out."""
+        if voice is None:
+            raise HTTPException(status_code=503, detail="not available")
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > MAX_MIC_BYTES:
+                raise HTTPException(status_code=413, detail="too large")
+        with speech_allowed():   # the owner just spoke to Alfred: a spoken reply is allowed
+            res = await voice.handle_mic(bytes(body), has_speaker=x_has_speaker == "1")
+        return {"heard": res.heard, "reply": res.reply, "follow_up": res.follow_up,
+                "audio_wav_b64": base64.b64encode(res.wav).decode() if res.wav else None}
 
     @app.get("/api/agents", dependencies=[Depends(require_owner)])
     async def list_agents() -> list[dict[str, Any]]:
@@ -210,6 +246,27 @@ def briefing_job(owner: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     return [("alfred", {"cron": f"{mm} {hh} * * *", "task_type": "briefing"})]
 
 
+def _service_token(settings: Settings, name: str, key: str) -> str:
+    """A core service's generated token from ``/run/alfred/<name>.json`` ("" if absent)."""
+    try:
+        return str(json.loads((settings.runtime_dir / f"{name}.json").read_text(encoding="utf-8")).get(key, ""))
+    except (FileNotFoundError, ValueError):
+        return ""
+
+
+def _voice_handler(settings: Settings, alfred: Alfred, audit: AuditLog) -> VoiceHandler | None:
+    """The voice handler, if ``tools/gen_compose.py`` has generated the voice container's token."""
+    path = settings.runtime_dir / "voice.json"
+    try:
+        token = json.loads(path.read_text(encoding="utf-8")).get("voice_service_token", "")
+    except (FileNotFoundError, ValueError):
+        token = ""
+    if len(token) < 24:
+        log.warning("voice disabled: no voice service token (run tools/gen_compose.py)")
+        return None
+    return VoiceHandler(SpeechClient(settings.voice_url, token), alfred, settings.audio_output, audit)
+
+
 def _apply_paused(registry: AgentRegistry, db: Database) -> None:
     """Restore each agent's paused flag from the database."""
     for name, info in registry.agents.items():
@@ -260,12 +317,33 @@ async def serve() -> None:
     reminders = ReminderStore(db)
     shopping = ShoppingList(db)
     prefs = PreferenceStore(db)
-    approvals = Approvals(db, Actions(shopping, reminders, owner.get("timezone", settings.timezone)), audit)
+    docker_token = _service_token(settings, "docker", "docker_proxy_token")
+    docker = DockerClient(settings.docker_url, docker_token) if len(docker_token) >= 24 else None
+    if docker is None:
+        log.warning("Docker proxy token missing (run tools/gen_compose.py): container actions disabled")
+    approvals = Approvals(db, Actions(shopping, reminders, owner.get("timezone", settings.timezone), docker), audit)
     alfred = Alfred(gateway, registry, db, audit, owner, persona_text, tier=models.get("router_tier", "small"),
                     reminders=reminders, prefs=prefs, shopping=shopping, approvals=approvals,
                     inbox=InboxStore(db), notify=notifier)
 
     alfred.briefing = Briefing(alfred, registry, tracker, audit)
+    alfred.health = HealthStore(db)
+
+    async def caretaker_upstream() -> dict[str, Any]:
+        # The caretaker has no Docker access; Alfred reads status via the proxy and passes it in.
+        out: dict[str, Any] = {}
+        if docker is not None:
+            for key, call in (("containers", docker.containers), ("docker", docker.disk)):
+                try:
+                    out[key] = await call()
+                except DockerUnavailable as exc:
+                    log.warning("docker proxy unavailable", extra={"error": str(exc)})
+        return out
+
+    alfred.upstream_providers["caretaker"] = caretaker_upstream
+    status_gather = make_gather(settings.profile, registry, tracker, audit, alfred.health, approvals, reminders,
+                                shopping, docker, describe_reminder)
+    voice = _voice_handler(settings, alfred, audit)
 
     def scheduled_jobs() -> list[tuple[str, dict[str, Any]]]:
         jobs = [(name, entry) for name, info in registry.agents.items() if not info.paused
@@ -281,7 +359,9 @@ async def serve() -> None:
             await alfred.run_scheduled(agent, task_type, payload)
 
     servers = [
-        uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker, reminders), host="0.0.0.0",
+        uvicorn.Server(uvicorn.Config(build_public_app(settings, registry, alfred, tracker, reminders, voice,
+                                                       status_gather, owner.get("timezone", settings.timezone)),
+                                      host="0.0.0.0",
                                       port=settings.public_port, log_config=None, server_header=False)),
         uvicorn.Server(uvicorn.Config(build_gateway_app(registry, gateway), host="0.0.0.0",
                                       port=settings.gateway_port, log_config=None, server_header=False)),
@@ -298,8 +378,11 @@ async def serve() -> None:
             audit.record("agent_paused" if paused else "agent_resumed", "owner", agent=name)
 
         bot = AlfredBot(settings.owner_discord_id, alfred, registry, tracker, audit, set_paused, reminders,
-                        shopping, approvals)
+                        shopping, approvals, voice)
         notifier.sender = bot.notify
+        alfred.card_sender = bot.send_card
+        if voice is not None:
+            voice.discord = bot
         coros.append(bot.start(settings.discord_token))
         # Reminders go out only as Discord text; with no Discord they wait (stay pending).
         tasks.append(asyncio.create_task(Scheduler(

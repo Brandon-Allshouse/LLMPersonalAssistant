@@ -1,0 +1,22 @@
+# Voice settings (spec section 11). Read by the voice container (stt, tts) and
+# the native listener (wake). Unknown keys are rejected.
+
+wake:
+  model: alfred               # "Alfred" / "Hey Alfred" (community model); hey_jarvis_v0.1 also available
+  threshold: 0.4              # raise if it wakes by mistake, lower if it misses you
+  max_record_s: 15            # hard cap on one request
+  start_timeout_s: 4          # give up if nothing is said after the chime
+  silence_end_ms: 900         # this much quiet ends the request
+  vad_threshold: 0.5          # Silero speech probability that counts as talking
+  max_gain: 30                # automatic boost for a quiet mic, judged from how loud the wake word was
+  chime: true                 # short quiet chime after the wake word (local speaker only)
+
+stt:
+  model: base.en              # faster-whisper model in data/voice-models/whisper (see benchmark)
+  beam_size: 1                # 1 = fastest
+  cpu_threads: 4
+
+tts:
+  voice: en_GB-vctk-medium    # Piper voice in data/voice-models/piper (audition: voice/samples.py)
+  speaker: p254               # the owner's pick from the audition
+  length_scale: 1.0           # speaking pace: above 1 is slower

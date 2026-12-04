@@ -9,12 +9,17 @@ Security rules enforced here:
   ephemeral refusal.
 * Errors never leak internals into Discord.
 
-Alerts (budget caps, spend limits) go to the owner as plain text DMs. Nothing
-here ever produces audio (spec section 3).
+Alerts (budget caps, spend limits) and reminders go to the owner as plain
+text DMs and never produce audio (spec section 3). Audio is produced only while
+handling one of the owner's own messages, inside ``speech_allowed()``:
+a voice message is answered with text plus a voice message, and a text message
+gets a spoken reply only when the owner asks Alfred to "say it".
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import logging
 from typing import Any, Awaitable, Callable
 
@@ -27,12 +32,15 @@ from .agent_registry import DispatchError
 from .costs import UsageTracker
 from .approvals import Approvals
 from .reminders import Reminder, ReminderStore, describe
-from .router import Alfred, Card
+from .router import Alfred, Card, Reply
 from .shopping import ShoppingList
+from .speech import Audio, speech_allowed
+from .voice import VoiceHandler, spoken_text, wants_speech
 
 log = logging.getLogger("alfred.discord")
 
 DISCORD_LIMIT = 2000
+MAX_VOICE_NOTE_BYTES = 10 * 1024 * 1024   # matches the voice container's cap
 
 # Commands that arrive with later phases; they answer politely until then.
 COMING_LATER: dict[str, tuple[str, str]] = {}
@@ -103,6 +111,26 @@ def format_weather(now: dict[str, Any], today: dict[str, Any], address: str) -> 
     return "\n".join(lines) + f"\nAt your service, {address}."
 
 
+def is_audio_attachment(content_type: str | None, filename: str, is_voice_message: bool) -> bool:
+    """True for a Discord voice message or an attached audio file."""
+    return is_voice_message or (content_type or "").startswith("audio/") or \
+        filename.lower().endswith((".ogg", ".opus", ".mp3", ".m4a", ".wav"))
+
+
+class VoiceMessageFile(discord.File):
+    """An OGG/Opus attachment carrying the extra fields a native Discord voice message needs."""
+
+    def __init__(self, audio: Audio) -> None:
+        super().__init__(io.BytesIO(audio.data), filename="voice-message.ogg")
+        self._duration = max(audio.duration_s, 0.1)
+        self._waveform = base64.b64encode(audio.waveform).decode()
+
+    def to_dict(self, index: int) -> dict[str, Any]:  # noqa: D102 - discord.py hook
+        data = super().to_dict(index)
+        data.update(duration_secs=round(self._duration, 2), waveform=self._waveform)
+        return data
+
+
 def is_owner_dm(author_id: int, owner_id: int, is_dm: bool, is_bot: bool) -> bool:
     """True only for a human-authored DM from the owner."""
     return is_dm and not is_bot and author_id == owner_id
@@ -160,7 +188,8 @@ HELP_TEXT = (
     "`/weather` now and today · `/reminders` upcoming reminders · `/list` shopping list\n"
     "`/pause <agent>` · `/resume <agent>` · `/help`\n"
     "`/brief` or \"Good morning, Alfred\": your daily briefing\n"
-    "Ask for a recipe (\"I want to eat chicken parm\") and use its buttons to fill the list."
+    "Ask for a recipe (\"I want to eat chicken parm\") and use its buttons to fill the list.\n"
+    "Send a voice message and I'll answer aloud; add \"say it\" to any message to hear the reply."
 )
 
 
@@ -177,11 +206,12 @@ class AlfredBot(discord.Client):
         reminders: Reminder store (delivery buttons, /reminders).
         shopping: Shopping list (/list, recipe buttons).
         approvals: Pending approvals (✅/❌ buttons).
+        voice: Voice handler (voice messages, "say it"); None if the voice service isn't configured.
     """
 
     def __init__(self, owner_id: int, alfred: Alfred, registry: AgentRegistry, tracker: UsageTracker,
                  audit: AuditLog, set_paused: Callable[[str, bool], None], reminders: ReminderStore,
-                 shopping: ShoppingList, approvals: Approvals) -> None:
+                 shopping: ShoppingList, approvals: Approvals, voice: VoiceHandler | None = None) -> None:
         intents = discord.Intents.none()
         intents.guilds = True       # not privileged; discord.py needs it for consistent state
         intents.dm_messages = True
@@ -196,6 +226,8 @@ class AlfredBot(discord.Client):
         self.reminders = reminders
         self.shopping = shopping
         self.approvals = approvals
+        self.voice = voice
+        self._last_spoken = ""
         self.tree = app_commands.CommandTree(self)
         self._register_commands()
 
@@ -218,17 +250,121 @@ class AlfredBot(discord.Client):
             if is_dm and not message.author.bot:
                 self.audit.record("ignored_dm", "discord", author_id=message.author.id)
             return
-        self.audit.record("owner_message", "owner", chars=len(message.content))
-        async with message.channel.typing():
-            reply = await self.alfred.respond(message.content)
+        # The owner asked: a spoken reply is allowed for this message only (spec section 3).
+        with speech_allowed():
+            await self._owner_message(message)
+
+    async def _owner_message(self, message: discord.Message) -> None:
+        channel = message.channel
+        voice_note = next((a for a in message.attachments
+                           if is_audio_attachment(a.content_type, a.filename, a.is_voice_message())), None)
+        if voice_note is not None:
+            text = await self._transcribe(channel, voice_note)
+            if not text:
+                return
+            await channel.send(f"🎙 Heard: {text}")
+            speak, via = True, "discord_voice"
+        else:
+            text, speak, repeat = wants_speech(message.content)
+            if repeat:
+                await self._say(channel, self._last_spoken, missing="There's nothing for me to repeat yet")
+                return
+            via = "discord_text"
+        if not text.strip():
+            return
+        self.audit.record("owner_message", "owner", chars=len(text), via=via)
+        async with channel.typing():
+            reply = await self.alfred.respond(text, channel=via)
+        await self._send_reply(channel, reply)
+        self._last_spoken = spoken_text(reply)
+        if speak:
+            await self._say(channel, self._last_spoken)
+
+    async def _transcribe(self, channel: discord.abc.Messageable, note: discord.Attachment) -> str | None:
+        """Download and transcribe a voice note; tell the owner if that isn't possible."""
+        if self.voice is None:
+            await channel.send(f"I can't listen to voice messages yet, {self.alfred.address}. Text will do nicely.")
+            return None
+        if note.size > MAX_VOICE_NOTE_BYTES:
+            await channel.send(f"That recording is rather long for me, {self.alfred.address}. Under two minutes, please.")
+            return None
+        async with channel.typing():
+            text = await self.voice.transcribe(await note.read())
+        if text is None:
+            await channel.send(f"My hearing has failed me, {self.alfred.address}. The voice service isn't answering.")
+        elif not text:
+            await channel.send(f"I'm afraid I couldn't make that out, {self.alfred.address}.")
+        self.audit.record("voice_request", "owner", via="discord_voice", bytes=note.size, understood=bool(text))
+        return text
+
+    async def _say(self, channel: discord.abc.Messageable, text: str, missing: str = "") -> None:
+        """Speak ``text`` as a Discord voice message (only ever inside an owner request)."""
+        if not text:
+            if missing:
+                await channel.send(f"{missing}, {self.alfred.address}.")
+            return
+        if self.voice is None:
+            await channel.send(f"I have no voice configured, {self.alfred.address}.")
+            return
+        audio = await self.voice.speak(text, "ogg")
+        if audio is None:
+            await channel.send(f"My voice has gone, {self.alfred.address}; the text above will have to do.")
+            return
+        await self._send_voice(channel, audio)
+
+    async def _send_reply(self, channel: discord.abc.Messageable, reply: Reply) -> None:
+        """Alfred's words, then each card (with its buttons)."""
         for chunk in split_message(reply.text):
-            await message.channel.send(chunk)
+            await channel.send(chunk)
         for card in reply.cards:
             chunks = split_message(card.text)
             for chunk in chunks[:-1]:
-                await message.channel.send(chunk)
+                await channel.send(chunk)
             view = card_view(card)
-            await message.channel.send(chunks[-1], view=view) if view else await message.channel.send(chunks[-1])
+            await channel.send(chunks[-1], view=view) if view else await channel.send(chunks[-1])
+
+    async def _send_voice(self, channel: discord.abc.Messageable, audio: Audio) -> None:
+        """Send audio as a native voice message; fall back to a plain audio file (spec section 8)."""
+        try:
+            target = await channel._get_channel()  # type: ignore[attr-defined]
+            with discord.http.handle_message_parameters(file=VoiceMessageFile(audio),
+                                                        flags=discord.MessageFlags(voice=True)) as params:
+                await self.http.send_message(target.id, params=params)
+        except (discord.HTTPException, AttributeError, TypeError) as exc:
+            log.warning("voice message failed; sending an audio file", extra={"error": type(exc).__name__})
+            await channel.send(file=discord.File(io.BytesIO(audio.data), filename="alfred-reply.ogg"))
+
+    # ------------------------------------------- the voice handler's Discord side
+    async def _owner_dm(self) -> discord.DMChannel:
+        user = self.get_user(self.owner_id) or await self.fetch_user(self.owner_id)
+        return user.dm_channel or await user.create_dm()
+
+    async def send_text(self, text: str) -> None:
+        """Post text to the owner's DMs (used for mic requests)."""
+        dm = await self._owner_dm()
+        for chunk in split_message(text):
+            await dm.send(chunk)
+
+    async def send_reply(self, reply: Reply) -> None:
+        """Post a full reply to the owner's DMs (used for mic requests)."""
+        self._last_spoken = spoken_text(reply)
+        await self._send_reply(await self._owner_dm(), reply)
+
+    async def send_voice(self, audio: Audio) -> None:
+        """Post a voice message to the owner's DMs (mic requests with AUDIO_OUTPUT discord/both)."""
+        await self._send_voice(await self._owner_dm(), audio)
+
+    async def send_card(self, card: Card) -> None:
+        """Send a card (with its buttons) to the owner's DMs: used for scheduled tasks' approval requests."""
+        try:
+            dm = await self._owner_dm()
+            chunks = split_message(card.text)
+            for chunk in chunks[:-1]:
+                await dm.send(chunk)
+            view = card_view(card)
+            await dm.send(chunks[-1], view=view) if view else await dm.send(chunks[-1])
+        except discord.DiscordException:
+            log.exception("could not deliver card to owner")
 
     async def notify(self, text: str) -> None:
         """Send a text alert to the owner's DMs (never audio)."""

@@ -5,12 +5,12 @@
 # mail-changing command word appears in the code. Only summaries leave.
 
 name: email
-description: "Checks the owner's inbox (read-only) and sorts new mail into urgent / needs_reply / fyi / ignore, extracting packages (carrier, status, expected date) and bills (payee, amount, due date). Use task 'check' to look for new mail now."
+description: "Read-only inbox. Task 'check': fetch new mail, sort it (urgent / needs_reply / fyi), extract packages and bills. Task 'search': find mail by sender or subject (e.g. American Express) over N days."
 version: 1
 model_tier: small
 escalation_allowed: false
-task_types: [check]
-tools: [fetch_new_mail]
+task_types: [check, search]
+tools: [fetch_new_mail, search_mail]
 egress:
   - imap.gmail.com:993        # IMAPS only; must match IMAP_HOST
 secrets: [IMAP_HOST, IMAP_USER, IMAP_APP_PASSWORD]
@@ -25,4 +25,6 @@ output_schema: schema.json
 owner_context: [timezone]
 payload_schema:
   type: object
-  properties: {}
+  properties:
+    query: { type: string, description: "search only: a sender or subject word, e.g. American Express" }
+    days: { type: integer, description: "search only: calendar days including today. 1 = today only, 2 = since yesterday, 7 = this past week (default 90)" }

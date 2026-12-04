@@ -106,6 +106,8 @@ def test_parse_helpers(agent_mod) -> None:
     now = dt.datetime(2026, 12, 3, 15, 20, tzinfo=ZoneInfo(TZ))
     assert parse.fast_parse("remind me every day in 2 minutes", now) is None, "recurring goes to the model"
     assert parse.fast_parse("remind me at 5 in 2 minutes", now) is None
+    assert parse.fast_parse("Remind me in 1 minute: voice test", now)["text"] == "Voice test", "no stray colon"
+    assert parse.fast_parse("in 1 minute: voice test", now)["text"] == "Voice test"
     assert parse.local_to_iso("2026-07-01T09:00", TZ) == "2026-07-01T09:00-04:00"  # DST offset
     with pytest.raises(ValueError):
         parse.local_to_iso("tomorrow", TZ)

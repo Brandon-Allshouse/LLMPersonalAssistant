@@ -99,7 +99,7 @@ class Briefing:
             "weather": weather,
             "reminders": self._reminders_today(now),
             "email": email,
-            "health": [],  # Pi caretaker warnings arrive in Phase 8
+            "health": self._alfred.health.warnings() if self._alfred.health is not None else [],
             "cost_yesterday": round(self._tracker.day_total(yesterday), 4),
             "shopping_items": len(shopping.items()) if shopping else 0,
         }

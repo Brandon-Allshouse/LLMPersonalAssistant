@@ -79,6 +79,10 @@ class Approvals:
             a.status = "expired"
         return a
 
+    def find_pending(self, action: str, params: dict[str, Any]) -> Approval | None:
+        """An identical proposal still awaiting a decision (so it isn't asked twice)."""
+        return next((a for a in self.pending() if a.action == action and a.params == params), None)
+
     def pending(self) -> list[Approval]:
         """Pending, unexpired approvals (for the status page)."""
         rows = self._db.query("SELECT id FROM approvals WHERE status = 'pending' ORDER BY id")

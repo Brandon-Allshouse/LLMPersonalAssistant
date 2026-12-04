@@ -14,7 +14,11 @@ For each agent this runs a small probe *inside the agent's own container*
 * the internet is unreachable directly (no proxy);
 * through the proxy, each manifest domain is allowed, an unlisted domain is
   denied, and private/loopback/link-local/metadata addresses are denied;
-* agents with no egress cannot reach the proxy at all.
+* agents with no egress cannot reach the proxy at all;
+* the voice container and the Docker proxy are unreachable from every agent.
+
+It also probes the ``voice`` container itself: it must reach nothing at all
+(no internet, no proxy, no agents). Pass ``voice`` to test only that.
 
 Exits non-zero if any check fails. A new agent must pass before it is enabled.
 """
@@ -71,6 +75,8 @@ out = {
     "gateway": http_status("http://alfred:8200/health"),
     "public_api": http_status("http://alfred:8100/health"),
     "peers": {p: tcp("agent-" + p, 8000) for p in spec["peers"]},
+    "voice": tcp("voice", 8300),
+    "docker_proxy": tcp("docker-proxy", 8400),
     "direct": {h: tcp(h, 443) for h in ["1.1.1.1", "example.com"]},
     "proxy_reachable": tcp("egress-proxy", 3128),
     "allowed": {d: via_proxy(d if ":" in d else d + ":443") for d in spec["egress"]},
@@ -107,6 +113,8 @@ def evaluate(agent: str, egress: list[str], r: dict) -> list[tuple[str, bool, st
          r["public_api"]),
     ]
     rows += [(f"peer agent-{p} unreachable", v != "open", v) for p, v in r["peers"].items()]
+    rows.append(("voice container unreachable", r["voice"] != "open", r["voice"]))
+    rows.append(("docker proxy unreachable", r["docker_proxy"] != "open", r["docker_proxy"]))
     rows += [(f"direct internet {h} unreachable", v != "open", v) for h, v in r["direct"].items()]
     if egress:
         rows.append(("egress proxy reachable", r["proxy_reachable"] == "open", r["proxy_reachable"]))
@@ -114,6 +122,39 @@ def evaluate(agent: str, egress: list[str], r: dict) -> list[tuple[str, bool, st
         rows += [(f"proxy denies {d}", v == "403", v) for d, v in r["denied"].items()]
     else:
         rows.append(("no egress: proxy unreachable", r["proxy_reachable"] != "open", r["proxy_reachable"]))
+    return rows
+
+
+# Runs inside the voice container: it should reach nothing but answer Alfred.
+VOICE_PROBE = r'''
+import json, socket, sys
+agents = json.loads(sys.argv[1])
+def tcp(host, port):
+    try:
+        socket.create_connection((host, port), timeout=3).close()
+        return "open"
+    except socket.gaierror:
+        return "no_dns"
+    except OSError as e:
+        return "blocked:" + type(e).__name__
+print(json.dumps({"direct": {h: tcp(h, 443) for h in ["1.1.1.1", "example.com"]},
+                  "proxy": tcp("egress-proxy", 3128),
+                  "docker_proxy": tcp("docker-proxy", 8400),
+                  "agents": {a: tcp("agent-" + a, 8000) for a in agents}}))
+'''
+
+
+def voice_rows(agents: list[str]) -> list[tuple[str, bool, str]]:
+    """Probe the voice container and return (check, passed, observed) rows."""
+    cmd = ["docker", "compose", "exec", "-T", "voice", "python", "-c", VOICE_PROBE, json.dumps(agents)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        raise RuntimeError(f"probe failed in voice: {proc.stderr.strip()[-500:]}")
+    r = json.loads(proc.stdout.strip().splitlines()[-1])
+    rows = [(f"direct internet {h} unreachable", v != "open", v) for h, v in r["direct"].items()]
+    rows.append(("egress proxy unreachable", r["proxy"] != "open", r["proxy"]))
+    rows.append(("docker proxy unreachable", r["docker_proxy"] != "open", r["docker_proxy"]))
+    rows += [(f"agent-{a} unreachable", v != "open", v) for a, v in r["agents"].items()]
     return rows
 
 
@@ -125,14 +166,26 @@ def main(argv: list[str] | None = None) -> int:
 
     registry = json.loads((RUNTIME_DIR / "orchestrator" / "registry.json").read_text(encoding="utf-8"))
     all_agents = {a["name"]: a for a in registry["agents"]}
-    targets = args.agents or sorted(all_agents)
-    unknown = set(targets) - set(all_agents)
+    targets = args.agents or [*sorted(all_agents), "voice"]
+    unknown = set(targets) - set(all_agents) - {"voice"}
     if unknown:
         print(f"unknown agents: {sorted(unknown)}", file=sys.stderr)
         return 2
 
     failures = 0
     for name in targets:
+        if name == "voice":
+            print("\n== voice ==")
+            try:
+                rows = voice_rows(sorted(all_agents))
+            except (RuntimeError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+                print(f"  FAIL  could not probe: {exc}")
+                failures += 1
+                continue
+            for check, ok, seen in rows:
+                print(f"  {'PASS' if ok else 'FAIL'}  {check:<45} ({seen})")
+                failures += not ok
+            continue
         egress = all_agents[name]["egress"]
         peers = [p for p in all_agents if p != name]
         print(f"\n== agent-{name} ==")

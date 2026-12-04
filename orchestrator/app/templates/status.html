@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Alfred · status</title>
+<link rel="stylesheet" href="/status/style.css">
+</head>
+<body>
+<header>
+  <h1>Alfred</h1>
+  <span class="muted">{{ profile }} · updated {{ now | when }}</span>
+  <form method="post" action="/status/logout"><button>Log out</button></form>
+</header>
+
+<main>
+<section>
+  <h2>Spending</h2>
+  <div class="tiles">
+    <div class="tile"><div class="big">${{ "%.4f" | format(cost.usd_today) }}</div>
+      <div class="muted">today of ${{ "%.2f" | format(cost.daily_usd_cap or 0) }} · {{ cost.calls_today }} calls</div>
+      <meter min="0" max="{{ cost.daily_usd_cap or 1 }}" high="{{ (cost.daily_usd_cap or 1) * 0.8 }}" value="{{ cost.usd_today }}"></meter></div>
+    <div class="tile"><div class="big">${{ "%.4f" | format(cost.usd_month) }}</div>
+      <div class="muted">this month of ${{ "%.2f" | format(cost.monthly_usd_cap or 0) }}</div>
+      <meter min="0" max="{{ cost.monthly_usd_cap or 1 }}" high="{{ (cost.monthly_usd_cap or 1) * 0.8 }}" value="{{ cost.usd_month }}"></meter></div>
+  </div>
+</section>
+
+<section>
+  <h2>Machine</h2>
+  {% if health %}
+    {% set m = health.result.machine %}
+    <p class="muted">Checked {{ health.ts | ago }}</p>
+    <div class="tiles">
+      <div class="tile"><div class="big">{{ m.disk_used_pct if m.disk_used_pct is not none else "?" }}%</div><div class="muted">disk of {{ m.disk_total_gb | gb }}</div></div>
+      <div class="tile"><div class="big">{{ m.mem_used_pct if m.mem_used_pct is not none else "?" }}%</div><div class="muted">memory of {{ m.mem_total_mb }} MB</div></div>
+      <div class="tile"><div class="big">{{ m.load1 if m.load1 is not none else "?" }}</div><div class="muted">load · {{ m.cpus }} CPUs</div></div>
+      <div class="tile"><div class="big">{{ "%.0f°C" | format(m.temp_c) if m.temp_c is not none else "n/a" }}</div><div class="muted">temperature</div></div>
+      <div class="tile"><div class="big">{{ m.uptime_h if m.uptime_h is not none else "?" }} h</div><div class="muted">uptime</div></div>
+      <div class="tile"><div class="big">{{ health.result.docker_reclaimable_gb | gb }}</div><div class="muted">Docker space to free</div></div>
+    </div>
+    {% if health.result.findings %}
+      <ul class="findings">
+      {% for f in health.result.findings %}<li class="{{ f.level }}">{{ f.text }}</li>{% endfor %}
+      </ul>
+    {% else %}<p class="ok">All is well.</p>{% endif %}
+  {% else %}<p class="muted">No health check yet.</p>{% endif %}
+</section>
+
+<section>
+  <h2>Agents</h2>
+  <table>
+    <tr><th>Agent</th><th>State</th><th>Last run</th><th>Today</th></tr>
+    {% for a in agents %}
+    <tr><td><strong>{{ a.name }}</strong><div class="muted small">{{ a.description }}</div></td>
+      <td class="{{ a.state }}">{{ a.state }}</td><td>{{ a.last_run | ago }}</td>
+      <td>{{ a.calls_today }} · ${{ "%.4f" | format(a.usd_today) }}</td></tr>
+    {% endfor %}
+  </table>
+  {% if services %}
+  <h3>Containers</h3>
+  <table>
+    {% for c in services %}
+    <tr><td>{{ c.service }}</td><td class="{{ 'healthy' if c.state == 'running' and c.health != 'unhealthy' else 'unreachable' }}">
+      {{ c.state }}{% if c.health %} · {{ c.health }}{% endif %}</td><td class="muted small">{{ c.status }}</td></tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+</section>
+
+<section class="cols">
+  <div>
+    <h2>Pending approvals</h2>
+    {% for ap in approvals %}
+      <p><strong>#{{ ap.id }}</strong> {{ ap.text }} <span class="muted small">({{ ap.requested_by }}, {{ ap.created | ago }})</span>
+      {% if ap.reason %}<br><em class="muted">{{ ap.reason }}</em>{% endif %}</p>
+    {% else %}<p class="muted">None. (Approve or decline in Discord.)</p>{% endfor %}
+  </div>
+  <div>
+    <h2>Upcoming reminders</h2>
+    {% for r in reminders %}<p>{{ r }}</p>{% else %}<p class="muted">None.</p>{% endfor %}
+  </div>
+  <div>
+    <h2>Shopping list</h2>
+    {% for section, lines in shopping.items() %}
+      <h3>{{ section }}</h3><ul>{% for l in lines %}<li>{{ l }}</li>{% endfor %}</ul>
+    {% else %}<p class="muted">Empty.</p>{% endfor %}
+  </div>
+</section>
+
+<section>
+  <h2>Recent activity</h2>
+  <form method="get" action="/status" class="filter">
+    <select name="agent">
+      <option value="">everyone</option>
+      {% for a in actors %}<option value="{{ a }}" {{ "selected" if a == actor_filter }}>{{ a }}</option>{% endfor %}
+    </select>
+    <button>Filter</button>
+  </form>
+  <table class="audit">
+    <tr><th>When</th><th>Who</th><th>What</th><th>Detail</th></tr>
+    {% for e in audit %}
+    <tr><td class="nowrap">{{ e.ts | when }}</td><td>{{ e.actor }}</td><td>{{ e.kind }}</td>
+      <td class="small mono">{{ e.detail[:220] }}</td></tr>
+    {% endfor %}
+  </table>
+</section>
+</main>
+</body>
+</html>
