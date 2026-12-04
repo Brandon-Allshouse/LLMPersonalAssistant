@@ -333,3 +333,64 @@ def test_docker_proxy_is_the_only_socket_holder() -> None:
     assert members == ["docker-proxy", "orchestrator"]
     care = compose["services"]["agent-caretaker"]
     assert "volumes" not in care and list(care["networks"]) == ["net_caretaker"], "caretaker: no mounts, no docker"
+
+
+# ------------------------------------------------------------------ approval buttons
+def test_approval_button_acknowledges_before_running_the_action() -> None:
+    """Discord gives a button 3 seconds; approved actions (freeing disk space) can take minutes."""
+    discord_bot = pytest.importorskip("app.discord_bot")
+    order: list[str] = []
+
+    class Resp:
+        async def edit_message(self, **kw):
+            order.append(f"ack view={kw.get('view')}")
+
+    class Followup:
+        async def send(self, text):
+            order.append(f"say {text[:20]}")
+
+    class Approvals:
+        async def decide(self, ref, approve):
+            order.append(f"run #{ref} {approve}")
+            await asyncio.sleep(0.01)          # stands in for a long prune
+            return "Freed 29.0 GB of Docker disk space."
+
+    interaction = SimpleNamespace(type=discord_bot.discord.InteractionType.component,
+                                  data={"custom_id": "apr:2:yes"}, user=SimpleNamespace(id=42),
+                                  response=Resp(), followup=Followup())
+    bot = SimpleNamespace(owner_id=42, approvals=Approvals())
+    run(discord_bot.AlfredBot.on_interaction(bot, interaction))
+    assert order[0] == "ack view=None", "buttons removed (and the tap acknowledged) before anything runs"
+    assert order[1].startswith("say ⏳ Approved") and order[2] == "run #2 True" and order[3].startswith("say Freed")
+
+
+def test_double_tap_runs_an_approval_once(tmp_path: Path) -> None:
+    """Two taps on ✅ in quick succession (the first still running) must not run the action twice."""
+    s = _setup(tmp_path)
+    runs: list[int] = []
+    real = s.actions.run
+
+    async def slow_run(action, params):
+        runs.append(1)
+        await asyncio.sleep(0.05)
+        return await real(action, params)
+    s.actions.run = slow_run
+    a = s.approvals.create("prune_images", {}, "frees space", "caretaker")
+
+    async def both():
+        return await asyncio.gather(s.approvals.decide(a.id, True), s.approvals.decide(a.id, True))
+    first, second = run(both())
+    assert len(runs) == 1, "the action ran exactly once"
+    assert first.startswith("Freed") and "already being handled" in second
+    assert s.approvals.get(a.id).status == "approved"
+
+
+def test_crashing_action_never_stays_running(tmp_path: Path) -> None:
+    s = _setup(tmp_path)
+
+    async def boom(action, params):
+        raise KeyError("unexpected")
+    s.actions.run = boom
+    a = s.approvals.create("prune_images", {}, "frees space", "caretaker")
+    assert "something went wrong" in run(s.approvals.decide(a.id, True))
+    assert s.approvals.get(a.id).status == "failed"

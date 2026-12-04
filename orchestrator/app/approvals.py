@@ -1,12 +1,15 @@
 """Pending approvals: an agent's proposed action waits here for the owner's ✅ or ❌.
 
 Approvals expire after 24 hours (spec section 8). Decisions are recorded in
-the audit log. An approval can only be decided once.
+the audit log. An approval can only be decided once: it is claimed with a
+single conditional UPDATE before anything runs, so two quick taps on the same
+button can't run the action twice.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
@@ -16,6 +19,7 @@ from .audit import AuditLog
 from .db import Database
 
 TTL_S = 24 * 3600
+log = logging.getLogger("alfred.approvals")
 
 
 @dataclass
@@ -28,7 +32,7 @@ class Approval:
     reason: str
     requested_by: str
     created: float
-    status: str  # pending | approved | denied | expired | failed
+    status: str  # pending | running | approved | denied | expired | failed
 
 
 class Approvals:
@@ -98,9 +102,12 @@ class Approvals:
         if a is None:
             return "That request no longer exists."
         if a.status != "pending":
-            return f"That request was already {a.status}."
+            return f"That request was already {'being handled' if a.status == 'running' else a.status}."
+        claim = "denied" if not approve else "running"
+        if not self._db.execute_count("UPDATE approvals SET status = ?, decided = ? WHERE id = ? AND status = 'pending'",
+                                      (claim, self._clock(), aid)):
+            return "That request is already being handled."
         if not approve:
-            self._db.execute("UPDATE approvals SET status = 'denied', decided = ? WHERE id = ?", (self._clock(), aid))
             self._audit.record("approval_denied", "owner", id=aid, action=a.action)
             return "Declined. Nothing was changed."
         try:
@@ -108,6 +115,9 @@ class Approvals:
             status = "approved"
         except ActionError as exc:
             result, status = f"It couldn't be done: {exc}", "failed"
+        except Exception:  # noqa: BLE001 - never leave an approval stuck in "running"; details go to the log
+            log.exception("approved action crashed", extra={"approval": aid, "action": a.action})
+            result, status = "It couldn't be done: something went wrong (noted in the log).", "failed"
         self._db.execute("UPDATE approvals SET status = ?, decided = ? WHERE id = ?", (status, self._clock(), aid))
         self._audit.record(f"approval_{status}", "owner", id=aid, action=a.action)
         return result

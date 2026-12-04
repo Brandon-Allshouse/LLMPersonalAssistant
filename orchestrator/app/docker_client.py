@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
+PRUNE_TIMEOUT_S = 660   # a little longer than the proxy's own 600 s, so the proxy reports first
 
 
 class DockerUnavailable(RuntimeError):
@@ -32,9 +33,9 @@ class DockerClient:
         self._http = httpx.AsyncClient(base_url=base_url, timeout=60, transport=transport,
                                        headers={"Authorization": f"Bearer {token}"})
 
-    async def _call(self, method: str, path: str) -> Any:
+    async def _call(self, method: str, path: str, timeout: float | None = None) -> Any:
         try:
-            r = await self._http.request(method, path)
+            r = await self._http.request(method, path, timeout=timeout or self._http.timeout)
         except httpx.HTTPError as exc:
             raise DockerUnavailable("docker proxy unreachable") from exc
         if r.status_code != 200:
@@ -62,4 +63,4 @@ class DockerClient:
 
     async def prune(self) -> dict[str, Any]:
         """Remove dangling images and unused build cache."""
-        return dict(await self._call("POST", "/prune-images"))
+        return dict(await self._call("POST", "/prune-images", timeout=PRUNE_TIMEOUT_S))

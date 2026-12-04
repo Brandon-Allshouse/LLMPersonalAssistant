@@ -78,6 +78,11 @@ class Database:
         with self._lock:
             self._conn.execute(sql, tuple(params))
 
+    def execute_count(self, sql: str, params: Iterable[Any] = ()) -> int:
+        """Run one parameterized write and return how many rows it changed (for atomic claims)."""
+        with self._lock:
+            return self._conn.execute(sql, tuple(params)).rowcount
+
     def query(self, sql: str, params: Iterable[Any] = ()) -> list[sqlite3.Row]:
         """Run one parameterized read and return all rows."""
         with self._lock:

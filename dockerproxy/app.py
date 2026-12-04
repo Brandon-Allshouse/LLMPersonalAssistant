@@ -34,6 +34,7 @@ SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 # Restarting these would cut Alfred off mid-request or remove the proxy itself.
 NEVER_RESTART = frozenset({"orchestrator", "docker-proxy"})
 DOCKER = "http://docker"   # host part is ignored over the unix socket
+PRUNE_TIMEOUT_S = 600
 
 
 def _project_filter() -> str:
@@ -115,8 +116,10 @@ def build_app(token: str, transport: httpx.AsyncBaseTransport) -> FastAPI:
 
     @app.post("/prune-images", dependencies=[Depends(require_token)])
     async def prune_images() -> dict[str, Any]:
-        r = await docker.post("/images/prune", params={"filters": json.dumps({"dangling": ["true"]})})
-        b = await docker.post("/build/prune")   # unused build cache only; images in use are untouched
+        # Freeing tens of GB can take minutes, so these two calls get a long timeout.
+        r = await docker.post("/images/prune", params={"filters": json.dumps({"dangling": ["true"]})},
+                              timeout=PRUNE_TIMEOUT_S)
+        b = await docker.post("/build/prune", timeout=PRUNE_TIMEOUT_S)   # unused cache only; in-use is untouched
         if r.status_code != 200 or b.status_code != 200:
             raise HTTPException(status_code=502, detail="prune failed")
         body = r.json()

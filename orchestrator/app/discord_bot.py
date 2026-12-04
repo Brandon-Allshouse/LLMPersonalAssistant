@@ -411,8 +411,13 @@ class AlfredBot(discord.Client):
             await interaction.response.edit_message(view=None)
             await interaction.followup.send(text)
         elif kind == "apr":
-            result = await self.approvals.decide(ref, approve=(action == "yes"))
+            # Acknowledge first: Discord gives a button 3 seconds, and an approved
+            # action (freeing Docker disk space) can take minutes. Removing the
+            # buttons also stops a second tap while it runs.
             await interaction.response.edit_message(view=None)
+            if action == "yes":
+                await interaction.followup.send("⏳ Approved. Working on it…")
+            result = await self.approvals.decide(ref, approve=(action == "yes"))
             await interaction.followup.send(result)
 
     async def _reminder_button(self, interaction: discord.Interaction, rid: int, action: str) -> None:
