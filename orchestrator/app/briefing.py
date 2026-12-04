@@ -81,6 +81,8 @@ class Briefing:
                 checked = True
             except asyncio.TimeoutError:
                 log.warning("briefing: email check timed out")
+            except Exception:  # noqa: BLE001 - the stored digest is still worth showing
+                log.exception("briefing: email check failed")
         d = inbox.digest(hours=18)
         week = inbox.digest(hours=7 * 24)
         return {"checked": checked or bool(d["urgent"] or d["needs_reply"] or d["fyi"]),

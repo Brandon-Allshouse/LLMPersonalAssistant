@@ -5,7 +5,8 @@ Components started here:
 * **Public API** (``ALFRED_PUBLIC_PORT``, 8100): health, agent list, manual
   task dispatch, ``/api/voice`` for the native mic listener, and the private
   status page at ``/status`` (see :mod:`app.status`). Published to
-  ``127.0.0.1`` only in dev. Every route except ``/health`` needs a token:
+  ``127.0.0.1`` only in dev. Also the "Talk to Alfred" page at ``/talk``
+  (see :mod:`app.talk`). Every route except ``/health`` needs a token:
   ``STATUS_PAGE_TOKEN``, or for ``/api/voice`` only, ``VOICE_API_TOKEN``.
   Requests from agent subnets are refused outright.
 * **Gateway API** (``ALFRED_GATEWAY_PORT``, 8200): the LLM gateway, the only
@@ -27,6 +28,7 @@ import os
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+import anthropic
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -54,7 +56,8 @@ from .shopping import ShoppingList
 from .scheduler import Scheduler
 from .docker_client import DockerClient, DockerUnavailable
 from .health import HealthStore
-from .status import build_status_router, make_gather
+from .status import build_status_router, declared_length, make_authenticator, make_gather
+from .talk import build_talk_router
 from .speech import SpeechClient, speech_allowed
 from .voice import VoiceHandler
 
@@ -62,6 +65,14 @@ log = logging.getLogger("alfred")
 
 HEALTH_INTERVAL_S = 30
 MAX_MIC_BYTES = 2 * 1024 * 1024   # 15 s of 16 kHz 16-bit mono is under 0.5 MB
+# Added to every public-API response that doesn't set its own (owner data must not be cached or sniffed).
+BASELINE_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+}
 
 
 def _bearer(authorization: str | None) -> str:
@@ -106,10 +117,27 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
                      tracker: UsageTracker | None = None, reminders: ReminderStore | None = None,
                      voice: VoiceHandler | None = None, status_gather: Any = None,
                      timezone: str = "UTC") -> FastAPI:
-    """Build the owner-facing API. See module docstring for the security model."""
+    """Build the owner-facing API. See module docstring for the security model.
+
+    Args:
+        settings: Tokens and ports. ``status_token`` guards the owner routes,
+            ``voice_api_token`` only ``/api/voice*``.
+        registry: Agent registry (also gives the agent subnet pool to refuse).
+        alfred, tracker, reminders, voice: Optional components; routes that need
+            a missing one answer 503 (``voice`` missing: no ``/talk`` page at all).
+        status_gather: Data source for ``/status``; None leaves the page out.
+        timezone: Owner's timezone for the status page.
+
+    Returns:
+        The FastAPI app (no OpenAPI/docs endpoints). Every response carries
+        :data:`BASELINE_HEADERS` unless the route set stricter ones.
+    """
     app = FastAPI(title="alfred", docs_url=None, redoc_url=None, openapi_url=None)
     if status_gather is not None:
         app.include_router(build_status_router(settings.status_token, status_gather, timezone))
+    if voice is not None:
+        # The talk page: same owner login as the status page (see app.talk for its security model).
+        app.include_router(build_talk_router(make_authenticator(settings.status_token), voice))
 
     @app.middleware("http")
     async def refuse_agent_networks(request: Request, call_next):  # type: ignore[no-untyped-def]
@@ -121,7 +149,11 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
             with contextlib.suppress(ValueError):
                 if ipaddress.ip_address(host) in ipaddress.ip_network(pool):
                     return JSONResponse({"detail": "forbidden"}, status_code=403)
-        return await call_next(request)
+        response = await call_next(request)
+        # Baseline headers on every response (JSON API, errors, 404s); pages set stricter ones themselves.
+        for name, value in BASELINE_HEADERS.items():
+            response.headers.setdefault(name, value)
+        return response
 
     def require_owner(authorization: str | None = Header(default=None)) -> None:
         if not hmac.compare_digest(_bearer(authorization).encode(), settings.status_token.encode()):
@@ -149,6 +181,8 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
         """One spoken request from the native listener: WAV in, text (and maybe WAV) out."""
         if voice is None:
             raise HTTPException(status_code=503, detail="not available")
+        if declared_length(request) > MAX_MIC_BYTES:
+            raise HTTPException(status_code=413, detail="too large")
         body = bytearray()
         async for chunk in request.stream():
             body.extend(chunk)
@@ -202,7 +236,16 @@ def build_public_app(settings: Settings, registry: AgentRegistry, alfred: Alfred
 
 
 def build_gateway_app(registry: AgentRegistry, gateway: LLMGateway | None = None) -> FastAPI:
-    """Build the agent-facing LLM gateway API."""
+    """Build the agent-facing LLM gateway API.
+
+    Args:
+        registry: Maps each per-agent gateway token to its agent (constant-time lookup there).
+        gateway: The LLM gateway; None (or disabled) answers 503.
+
+    Returns:
+        The FastAPI app. Each call is attributed to the agent its token belongs
+        to, never to anything the request body claims; refusals name only the reason class.
+    """
     app = FastAPI(title="alfred-gateway", docs_url=None, redoc_url=None, openapi_url=None)
 
     def require_agent(authorization: str | None = Header(default=None)) -> str:
@@ -227,13 +270,18 @@ def build_gateway_app(registry: AgentRegistry, gateway: LLMGateway | None = None
             res = await gateway.complete(agent, tier=tier, system=body.system,
                                          messages=[m.model_dump() for m in body.messages],
                                          max_tokens=body.max_tokens, cache_key=body.cache_key,
-                                         json_schema=body.json_schema)
+                                         json_schema=body.json_schema, daily_usd=info.budget_usd_per_day)
         except TierNotAllowed:
             return JSONResponse({"detail": "model calls not allowed for this agent"}, status_code=403)
         except (BudgetExceeded, RateLimited) as exc:
             return JSONResponse({"detail": f"refused: {type(exc).__name__}"}, status_code=429)
         except GatewayUnavailable:
             return JSONResponse({"detail": "model unavailable"}, status_code=503)
+        except anthropic.APIError as exc:
+            # A rejected request (our bug or a bad agent payload): already audited by the
+            # gateway; the agent gets a generic answer, never the upstream error text.
+            log.warning("model request rejected", extra={"agent": agent, "error": type(exc).__name__})
+            return JSONResponse({"detail": "model request rejected"}, status_code=502)
         return JSONResponse(res.public())
 
     return app
@@ -246,8 +294,9 @@ def briefing_job(owner: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         return []
     try:
         hh, mm = (int(x) for x in str(cfg.get("scheduled_time", "07:30")).split(":"))
-        assert 0 <= hh < 24 and 0 <= mm < 60
-    except (ValueError, AssertionError):
+        if not (0 <= hh < 24 and 0 <= mm < 60):
+            raise ValueError("out of range")
+    except ValueError:
         log.error("briefing.scheduled_time must be HH:MM")
         return []
     return [("alfred", {"cron": f"{mm} {hh} * * *", "task_type": "briefing"})]
@@ -403,6 +452,8 @@ async def serve() -> None:
     finally:
         for t in tasks:
             t.cancel()
+        if voice is not None and voice.speech is not None:
+            await voice.speech.aclose()  # release pooled connections to the voice container
 
 
 if __name__ == "__main__":

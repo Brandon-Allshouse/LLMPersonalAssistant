@@ -104,6 +104,7 @@ class Settings:
             voice_api_token=voice_token,
             audio_output=audio_output,
             voice_url=os.environ.get("ALFRED_VOICE_URL", "http://voice:8300"),
+            docker_url=os.environ.get("ALFRED_DOCKER_URL", "http://docker-proxy:8400"),
         )
 
 

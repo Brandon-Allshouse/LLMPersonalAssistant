@@ -7,25 +7,25 @@
 # Egress = the feed and calendar hosts it may read. To use a feed from another
 # site, add its exact hostname here and run `python tools/gen_compose.py`.
 
-name: briefing
+name: briefing              # agent id; must match the folder name
 description: "The owner's daily rundown: weather, schedule, reminders, important email, packages, bills, headlines and a suggested plan. Alfred runs it for 'good morning', 'brief me' or /brief."
-version: 1
-model_tier: small
-escalation_allowed: false
-task_types: [brief]
-tools: [fetch_headlines, fetch_calendar]
-egress:
+version: 1                  # bump when behaviour changes
+model_tier: small           # none | small | strong (cheapest that works)
+escalation_allowed: false   # rerun once on strong when confidence < 0.6
+task_types: [brief]         # anything else gets out_of_scope
+tools: [fetch_headlines, fetch_calendar] # only these can be registered (SDK allowlist)
+egress:                     # exact hosts via the egress proxy; [] = no internet
   - feeds.npr.org
   - feeds.bbci.co.uk
   - calendar.google.com
-secrets: [CALENDAR_ICS_URL]
-proposed_actions: []
+secrets: [CALENDAR_ICS_URL] # env var names read from this agent's own .env
+proposed_actions: []        # actions it may PROPOSE; Alfred runs them only after owner approval
 schedule: []                 # the optional morning text is scheduled by Alfred from owner.yaml
-budget_usd_per_day: 0.05
-mem_limit: 192m
-output_schema: schema.json
+budget_usd_per_day: 0.05    # gateway refuses model calls past this
+mem_limit: 192m             # container memory cap
+output_schema: schema.json  # JSON Schema every ok result must satisfy
 # Owner facts Alfred may share with this agent (least privilege).
 owner_context: [address_as, timezone, rss_feeds]
-payload_schema:
+payload_schema:             # task payload shape: shown to Alfred's router, types/enums enforced by the SDK
   type: object
   properties: {}

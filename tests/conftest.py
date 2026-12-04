@@ -1,4 +1,9 @@
-"""Shared fixtures: build throwaway agent folders for SDK and generator tests."""
+"""Shared fixtures for the host-side suite.
+
+* ``make_agent``: builds throwaway agent folders for SDK and generator tests.
+* The no-network guard lives in ``tests/netguard.py`` and is loaded for every
+  test (including ``agents/*/tests``) through ``-p tests.netguard`` in pytest.ini.
+"""
 
 from __future__ import annotations
 
@@ -8,6 +13,7 @@ from typing import Callable
 
 import pytest
 import yaml
+
 
 DEFAULT_MANIFEST = {
     "name": "demo",

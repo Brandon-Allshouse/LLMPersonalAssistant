@@ -12,3 +12,9 @@ tests/
 *.md
 !agents/*/skill.md
 !orchestrator/skill.md
+# Owner data and key material never belong in an image (config is mounted at runtime).
+config/owner.yaml
+**/*.pem
+**/*.key
+.githooks/
+.gitleaks.toml

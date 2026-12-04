@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from alfred_agent import Agent, GatewayError, TaskRequest, TaskResult, TaskStatus, setup_logging
 
@@ -24,7 +24,34 @@ setup_logging("agent-reminders")
 agent = Agent.from_env()
 
 
+def owner_now(tz: str, now_s: object) -> tuple[str, dt.datetime]:
+    """The owner's timezone name and current local time, always timezone-aware.
+
+    Args:
+        tz: IANA zone name from Alfred; an unknown name falls back to ``UTC``
+            rather than failing the task.
+        now_s: ISO 8601 time from Alfred (``context.upstream.now``), or None.
+
+    Returns:
+        ``(zone name actually used, now in that zone)``. A naive ``now_s`` is
+        read as local time in the zone; an aware one is converted to it, so
+        the model is always shown the owner's wall-clock time and every later
+        comparison is between aware datetimes.
+    """
+    try:
+        zone = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz, zone = "UTC", ZoneInfo("UTC")
+    try:
+        now = dt.datetime.fromisoformat(str(now_s)) if now_s else dt.datetime.now(zone)
+    except ValueError:
+        now = dt.datetime.now(zone)
+    now = now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone)
+    return tz, now
+
+
 def _clarify(question: str) -> TaskResult:
+    """A ``needs_clarification`` result asking ``question`` (trimmed)."""
     return TaskResult(status=TaskStatus.NEEDS_CLARIFICATION, result={"question": question[:300]},
                       speakable=question[:300], confidence=0.5)
 
@@ -38,13 +65,9 @@ async def parse(req: TaskRequest) -> TaskResult:
         text = " ".join(str(v) for v in req.payload.values() if isinstance(v, (str, int, float))).strip()
     text = text[:500]
     tz = str(req.context.upstream.get("timezone") or req.context.owner.get("timezone") or "UTC")
-    now_s = req.context.upstream.get("now")
     if not text:
         return _clarify("What would you like to be reminded about, and when?")
-    try:
-        now = dt.datetime.fromisoformat(now_s) if now_s else dt.datetime.now(ZoneInfo(tz))
-    except ValueError:
-        now = dt.datetime.now(ZoneInfo(tz))
+    tz, now = owner_now(tz, req.context.upstream.get("now"))
 
     quick = fast_parse(text, now)
     if quick:

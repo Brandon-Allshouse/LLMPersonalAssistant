@@ -1,0 +1,10 @@
+{
+  "name": "Talk to Alfred",
+  "short_name": "Alfred",
+  "start_url": "/talk",
+  "scope": "/talk",
+  "display": "standalone",
+  "background_color": "#1f2125",
+  "theme_color": "#1f2125",
+  "icons": [{ "src": "/talk/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }]
+}

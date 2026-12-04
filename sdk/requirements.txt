@@ -5,3 +5,7 @@ pydantic==2.14.4
 httpx==0.29.0
 PyYAML==6.0.3
 jsonschema==4.23.0
+# FastAPI's own dependency, pinned because a floating opentelemetry-api broke every
+# service: 1.46.0 changed get_logger() and FastAPI 0.165.1's telemetry hook crashed
+# each request with a 500. Move it only together with fastapi, after a test build.
+opentelemetry-api==1.45.3

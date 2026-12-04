@@ -173,7 +173,8 @@ def check_code() -> bool:
 
 def check_tests() -> bool:
     """pytest and generated-file freshness."""
-    t = run([PY, "-m", "pytest", "-p", "no:cacheprovider", "-o", "addopts=--import-mode=importlib"])
+    t = run([PY, "-m", "pytest", "-p", "no:cacheprovider", "-o", "addopts=--import-mode=importlib",
+              "-p", "tests.netguard"])  # keep the no-network guard from pytest.ini
     last = (t.stdout.strip().splitlines() or ["?"])[-1]
     print(f"  pytest:       {last}")
     g = run([PY, "tools/gen_compose.py", "--check"])

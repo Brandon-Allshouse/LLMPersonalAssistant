@@ -2,24 +2,24 @@
 # It calls no model. Its single egress domain exists so the isolation test can
 # prove the proxy allows listed domains and refuses everything else.
 
-name: echo
+name: echo                  # agent id; must match the folder name
 description: "Diagnostic agent that echoes text back. Use only when the owner asks to test the agent framework."
-version: 1
-model_tier: none
-escalation_allowed: false
-task_types: [echo]
-tools: [echo_text]
-egress:
+version: 1                  # bump when behaviour changes
+model_tier: none            # none | small | strong (cheapest that works)
+escalation_allowed: false   # rerun once on strong when confidence < 0.6
+task_types: [echo]          # anything else gets out_of_scope
+tools: [echo_text]          # only these can be registered (SDK allowlist)
+egress:                     # exact hosts via the egress proxy; [] = no internet
   - example.com
-secrets: []
-proposed_actions: []
-schedule: []
-budget_usd_per_day: 0
-mem_limit: 128m
-output_schema: schema.json
+secrets: []                 # env var names read from this agent's own .env
+proposed_actions: []        # actions it may PROPOSE; Alfred runs them only after owner approval
+schedule: []                # cron entries Alfred triggers; agents never self-schedule
+budget_usd_per_day: 0       # gateway refuses model calls past this
+mem_limit: 128m             # container memory cap
+output_schema: schema.json  # JSON Schema every ok result must satisfy
 # Owner facts Alfred may share with this agent (least privilege).
 owner_context: []
-payload_schema:
+payload_schema:             # task payload shape: shown to Alfred's router, types/enums enforced by the SDK
   type: object
   required: [text]
   properties:

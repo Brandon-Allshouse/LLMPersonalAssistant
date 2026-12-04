@@ -39,7 +39,10 @@ async def get_forecast(latitude: float, longitude: float, units: dict[str, str] 
         resp = await client.get(API_URL, params=params)
         resp.raise_for_status()
         data = resp.json()
-    _cache[key] = (time.time() + CACHE_TTL_S, data)
+    now = time.time()
+    for stale in [k for k, (exp, _) in _cache.items() if exp <= now]:  # keep memory bounded
+        del _cache[stale]
+    _cache[key] = (now + CACHE_TTL_S, data)
     return data
 
 

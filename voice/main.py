@@ -43,10 +43,14 @@ log = logging.getLogger("alfred.listener")
 
 
 class FrameSource(Protocol):
+    """Anything that yields 80 ms int16 frames (the microphone, or a fake in tests)."""
+
     def read(self, timeout: float = 5.0) -> np.ndarray: ...
 
 
 class SpeechProb(Protocol):
+    """Anything that scores a frame's speech probability (Silero VAD, or a fake in tests)."""
+
     def prob(self, frame: np.ndarray) -> float: ...
     def reset(self) -> None: ...
 
@@ -133,7 +137,11 @@ class AlfredClient:
     def __init__(self, base_url: str, token: str) -> None:
         import httpx
 
-        self._http = httpx.Client(base_url=base_url, timeout=120, headers={"Authorization": f"Bearer {token}"})
+        # One client for the listener's lifetime: keep-alive saves a connection set-up per request.
+        # Connecting should be instant (localhost / the Pi's compose network), so a stopped Alfred
+        # is reported in seconds; reading allows for Alfred thinking and synthesising a long reply.
+        self._http = httpx.Client(base_url=base_url, timeout=httpx.Timeout(120, connect=5),
+                                  headers={"Authorization": f"Bearer {token}"})
 
     def healthy(self) -> bool:
         """True if Alfred answers (``/health`` needs no token)."""

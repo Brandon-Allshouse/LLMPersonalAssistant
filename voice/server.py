@@ -18,6 +18,7 @@ import base64
 import hmac
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Literal
 
@@ -29,7 +30,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from .config import load_voice_config
 from .stt import AudioTooLong, LocalSTT, STTUnavailable, make_stt
 from .textclean import speakable
-from .tts import PiperTTS, TTSUnavailable
+from .tts import PiperTTS, Speech, TTSUnavailable
 
 log = logging.getLogger("alfred.voice")
 
@@ -58,21 +59,33 @@ async def read_capped(request: Request, limit: int = MAX_BODY) -> bytes:
 
 
 def build_app(token: str, stt: LocalSTT | None, tts: PiperTTS | None) -> FastAPI:
-    """Build the API around already-loaded engines (either may be None if its model is missing)."""
+    """Build the API around already-loaded engines (either may be None if its model is missing).
+
+    Args:
+        token: ``VOICE_SERVICE_TOKEN``; compared in constant time on every route but ``/health``.
+        stt: Loaded speech-to-text engine, or None (``/stt`` then answers 503).
+        tts: Loaded Piper voice, or None (``/tts`` then answers 503).
+
+    Returns:
+        The FastAPI app (no docs or OpenAPI routes).
+    """
     app = FastAPI(title="alfred-voice", docs_url=None, redoc_url=None, openapi_url=None)
 
     def require_token(authorization: str | None = Header(default=None)) -> None:
+        """401 unless the bearer token matches (``hmac.compare_digest``: no timing leak)."""
         given = (authorization or "").removeprefix("Bearer ")
         if not authorization or not hmac.compare_digest(given.encode(), token.encode()):
             raise HTTPException(status_code=401, detail="unauthorized")
 
     @app.get("/health")
     async def health() -> dict[str, object]:
+        """Unauthenticated liveness: which models are loaded (names only)."""
         return {"status": "ok" if stt and tts else "degraded", "stt": stt.name if stt else None,
                 "tts": tts.name if tts else None}
 
     @app.post("/stt", dependencies=[Depends(require_token)])
     async def transcribe(request: Request) -> dict[str, object]:
+        """Audio bytes (size-capped) -> transcript. 400 unreadable, 413 too big or too long."""
         if stt is None:
             raise HTTPException(status_code=503, detail="speech-to-text unavailable")
         audio = await read_capped(request)
@@ -87,20 +100,44 @@ def build_app(token: str, stt: LocalSTT | None, tts: PiperTTS | None) -> FastAPI
 
     @app.post("/tts", dependencies=[Depends(require_token)])
     async def synthesize(body: TTSBody) -> Response:
+        """Text -> WAV or OGG/Opus. The waveform header is only computed for OGG (Discord needs it)."""
         if tts is None:
             raise HTTPException(status_code=503, detail="text-to-speech unavailable")
         text = speakable(body.text)
         if not text:
             raise HTTPException(status_code=400, detail="nothing to say")
-        speech = await run_in_threadpool(tts.synthesize, text)
-        data = await run_in_threadpool(speech.ogg_opus if body.format == "ogg" else speech.wav)
+        ogg = body.format == "ogg"
+
+        def render() -> tuple[Speech, bytes]:
+            # Synthesis and encoding in one worker-thread hop.
+            speech_ = tts.synthesize(text)
+            return speech_, (speech_.ogg_opus() if ogg else speech_.wav())
+
+        speech, data = await run_in_threadpool(render)
         log.info("synthesised", extra={"chars": len(text), "audio_s": round(speech.duration_s, 2),
                                        "latency_ms": speech.latency_ms, "format": body.format})
-        return Response(data, media_type="audio/ogg" if body.format == "ogg" else "audio/wav", headers={
-            "X-Audio-Duration": f"{speech.duration_s:.2f}",
-            "X-Waveform": base64.b64encode(speech.waveform()).decode()})
+        headers = {"X-Audio-Duration": f"{speech.duration_s:.2f}"}
+        if ogg:
+            headers["X-Waveform"] = base64.b64encode(speech.waveform()).decode()
+        return Response(data, media_type="audio/ogg" if ogg else "audio/wav", headers=headers)
 
     return app
+
+
+def warm_up(stt: LocalSTT | None, tts: PiperTTS | None) -> None:
+    """Run each loaded engine once at start-up so the owner's first request isn't the slow one.
+
+    A failure here is logged and ignored: the engine still serves (cold) requests.
+    """
+    for name, engine in (("stt", stt), ("tts", tts)):
+        if engine is None:
+            continue
+        try:
+            started = time.perf_counter()
+            engine.warm_up()
+            log.info("warmed up", extra={"engine": name, "ms": int((time.perf_counter() - started) * 1000)})
+        except Exception as exc:  # noqa: BLE001 - warm-up is best effort
+            log.warning("warm-up failed", extra={"engine": name, "error": type(exc).__name__})
 
 
 def main() -> None:
@@ -123,6 +160,7 @@ def main() -> None:
         tts = PiperTTS(models / "piper" / f"{cfg.tts.voice}.onnx", cfg.tts.speaker, cfg.tts.length_scale)
     except TTSUnavailable as exc:
         log.error("text-to-speech disabled", extra={"error": str(exc)})
+    warm_up(stt, tts)
     log.info("voice service ready", extra={"stt": stt.name if stt else None, "tts": tts.name if tts else None})
     uvicorn.run(build_app(token, stt, tts), host="0.0.0.0", port=8300, log_config=None, server_header=False)  # nosec B104 - container-internal listen; exposure is set by compose networks/ports
 

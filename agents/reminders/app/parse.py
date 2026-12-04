@@ -33,6 +33,10 @@ def clean_text(text: str) -> str:
 def fast_parse(text: str, now: dt.datetime) -> dict | None:
     """Parse 'remind me to X in N <unit>' without a model.
 
+    Args:
+        text: The owner's request (untrusted; only matched by regex).
+        now: The owner's current local time, timezone-aware.
+
     Returns:
         A reminder dict, or ``None`` if the request needs the model (anything
         recurring, with a clock time, or not matching the simple form).
@@ -54,7 +58,12 @@ def fast_parse(text: str, now: dt.datetime) -> dict | None:
     subject = clean_text((text[:m.start()] + text[m.end():]).strip())
     if not subject:
         return None
-    due = now + dt.timedelta(**{unit: n})
+    if unit in ("minutes", "hours") and now.tzinfo is not None:
+        # Elapsed time: do the sum in UTC. Python adds to an aware datetime on
+        # the wall clock, so "in 2 hours" across a DST change would be 1 or 3.
+        due = (now.astimezone(dt.timezone.utc) + dt.timedelta(**{unit: n})).astimezone(now.tzinfo)
+    else:
+        due = now + dt.timedelta(**{unit: n})  # days/weeks: same wall-clock time, as people mean it
     return {"text": subject, "due_at": due.replace(second=0, microsecond=0).isoformat(timespec="minutes"),
             "repeat": "none", "lead_time_min": 0, "parsed_by": "rules"}
 

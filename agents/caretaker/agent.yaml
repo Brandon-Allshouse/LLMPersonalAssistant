@@ -3,23 +3,23 @@
 # It reads its own container's /proc and /sys (which describe the machine) and
 # gets container status from Alfred. It may only PROPOSE the two actions below.
 
-name: caretaker
+name: caretaker             # agent id; must match the folder name
 description: "Checks the machine's health (memory, disk, load, uptime; temperature and throttling on the Pi) and Alfred's containers, and proposes fixes (restart a container, free Docker disk space) for the owner's approval. Use task 'check' for 'how is the system?'."
-version: 1
-model_tier: none
-escalation_allowed: false
-task_types: [check]
-tools: []
-egress: []
-secrets: []
-proposed_actions: [restart_container, prune_images]
-schedule:
+version: 1                  # bump when behaviour changes
+model_tier: none            # none | small | strong (cheapest that works)
+escalation_allowed: false   # rerun once on strong when confidence < 0.6
+task_types: [check]         # anything else gets out_of_scope
+tools: []                   # only these can be registered (SDK allowlist)
+egress: []                  # exact hosts via the egress proxy; [] = no internet
+secrets: []                 # env var names read from this agent's own .env
+proposed_actions: [restart_container, prune_images] # actions it may PROPOSE; Alfred runs them only after owner approval
+schedule:                   # cron entries Alfred triggers; agents never self-schedule
   - cron: "*/15 * * * *"      # every 15 minutes; Alfred triggers it and adds container status
     task_type: check
-budget_usd_per_day: 0
-mem_limit: 64m
-output_schema: schema.json
+budget_usd_per_day: 0       # gateway refuses model calls past this
+mem_limit: 64m              # container memory cap
+output_schema: schema.json  # JSON Schema every ok result must satisfy
 owner_context: []
-payload_schema:
+payload_schema:             # task payload shape: shown to Alfred's router, types/enums enforced by the SDK
   type: object
   properties: {}

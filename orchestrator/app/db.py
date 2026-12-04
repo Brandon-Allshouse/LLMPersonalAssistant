@@ -39,6 +39,10 @@ CREATE TABLE IF NOT EXISTS audit (
     detail TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+-- The audit table only grows: these keep the status page's per-actor filter and
+-- "last run" lookup from scanning it all.
+CREATE INDEX IF NOT EXISTS audit_actor ON audit(actor, id);
+CREATE INDEX IF NOT EXISTS audit_kind_actor ON audit(kind, actor, ts);
 
 CREATE TABLE IF NOT EXISTS chat (
     id INTEGER PRIMARY KEY,
@@ -46,6 +50,7 @@ CREATE TABLE IF NOT EXISTS chat (
     role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
     content TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS chat_ts ON chat(ts);
 
 CREATE TABLE IF NOT EXISTS kv (
     key TEXT PRIMARY KEY,
@@ -58,8 +63,17 @@ CREATE TABLE IF NOT EXISTS kv (
 class Database:
     """Thread-safe wrapper around one SQLite connection.
 
+    Calls are synchronous and short (a small local file), so they run directly
+    on the event loop; a lock serialises the scheduler, Discord and API callers.
+
+    Security: every method takes SQL text written in this codebase plus a
+    separate parameter tuple. Never format untrusted text into ``sql``.
+
     Args:
         path: Database file, or ``":memory:"`` for tests.
+
+    Raises:
+        sqlite3.Error: If the file can't be opened or the schema can't be applied.
     """
 
     def __init__(self, path: str | Path) -> None:

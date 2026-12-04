@@ -54,7 +54,10 @@ class Scheduler:
         self._tz = ZoneInfo(tz)
         self._clock = clock or (lambda: dt.datetime.now(self._tz))
         self._ran: set[str] = set()
-        self._running: set[asyncio.Task] = set()
+        # Running background jobs by (agent, task_type): a job still running when
+        # its next slot comes round is skipped, not stacked (no duplicate IMAP
+        # checks, and no duplicate model calls to pay for).
+        self._running: dict[tuple[str, str], asyncio.Task] = {}
 
     def due_jobs(self) -> list[tuple[str, str, dict[str, Any]]]:
         """Schedule entries matching the current local minute that haven't run this minute."""
@@ -77,15 +80,34 @@ class Scheduler:
         return out
 
     def start_jobs(self) -> int:
-        """Launch due jobs in the background (a slow IMAP check must not delay reminders)."""
+        """Launch due jobs in the background (a slow IMAP check must not delay reminders).
+
+        Returns:
+            How many jobs were started (due jobs whose previous run is still
+            going are skipped and logged).
+        """
         if self._run_job is None:
             return 0
-        jobs = self.due_jobs()
-        for agent, task_type, payload in jobs:
+        started = 0
+        for agent, task_type, payload in self.due_jobs():
+            key = (agent, task_type)
+            if key in self._running:
+                log.warning("scheduled job still running; skipping this slot",
+                            extra={"agent": agent, "type": task_type})
+                continue
             t = asyncio.create_task(self._run_job(agent, task_type, payload))
-            self._running.add(t)
-            t.add_done_callback(self._running.discard)
-        return len(jobs)
+            self._running[key] = t
+            t.add_done_callback(lambda done, k=key: self._job_done(k, done))
+            started += 1
+        return started
+
+    def _job_done(self, key: tuple[str, str], task: asyncio.Task) -> None:
+        """Forget a finished job and log (never re-raise) any exception it ended with."""
+        if self._running.get(key) is task:
+            del self._running[key]
+        if not task.cancelled() and task.exception() is not None:
+            log.error("scheduled job failed", extra={"agent": key[0], "type": key[1],
+                                                      "error": type(task.exception()).__name__})
 
     async def tick(self) -> int:
         """Deliver every due reminder once. Returns how many were delivered."""

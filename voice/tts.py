@@ -10,12 +10,16 @@ import io
 import json
 import threading
 import time
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from .audio import to_wav, waveform
+
+
+CACHE_SIZE = 4   # recent replies kept in memory (900 chars is about 1 min of speech, ~2.6 MB each)
 
 
 class TTSUnavailable(RuntimeError):
@@ -32,15 +36,19 @@ class Speech:
 
     @property
     def duration_s(self) -> float:
+        """Length of the audio in seconds."""
         return len(self.pcm) / self.rate
 
     def wav(self) -> bytes:
+        """The audio as a 16-bit mono WAV file (for the laptop speaker and the talk page)."""
         return to_wav(self.pcm, self.rate)
 
     def ogg_opus(self) -> bytes:
+        """The audio as OGG/Opus at 48 kHz (Discord voice messages)."""
         return to_ogg_opus(self.pcm, self.rate)
 
     def waveform(self) -> bytes:
+        """256-point peak waveform for a Discord voice message."""
         return waveform(self.pcm)
 
 
@@ -70,16 +78,45 @@ class PiperTTS:
         self._syn = SynthesisConfig(speaker_id=speakers.get(speaker) if speaker else None,
                                     length_scale=length_scale)
         self._lock = threading.Lock()
+        # The same reply is often asked for twice in a row (WAV for the laptop speaker and
+        # OGG for Discord when AUDIO_OUTPUT=both): keep the last few so only one is synthesised.
+        self._recent: OrderedDict[str, Speech] = OrderedDict()
 
-    def synthesize(self, text: str) -> Speech:
-        """Speak ``text`` (plain text; see :func:`voice.textclean.speakable`)."""
+    def _render(self, text: str) -> Speech:
+        """Run Piper on ``text``; the caller holds ``self._lock``."""
         start = time.perf_counter()
-        with self._lock:
-            chunks = list(self._voice.synthesize(text, syn_config=self._syn))
+        chunks = list(self._voice.synthesize(text, syn_config=self._syn))
         if not chunks:
             return Speech(np.zeros(0, dtype=np.int16), 22_050, 0)
         pcm = np.concatenate([c.audio_int16_array for c in chunks])
         return Speech(pcm, chunks[0].sample_rate, int((time.perf_counter() - start) * 1000))
+
+    def synthesize(self, text: str) -> Speech:
+        """Speak ``text`` (plain text; see :func:`voice.textclean.speakable`).
+
+        Returns:
+            The samples. A repeat of one of the last :data:`CACHE_SIZE` texts is served
+            from memory (``latency_ms`` 0) instead of being synthesised again.
+
+        Thread-safe: one synthesis at a time (onnxruntime already uses every core), and the
+        cache is checked under the same lock so two concurrent requests for the same
+        text synthesise it once.
+        """
+        with self._lock:
+            hit = self._recent.get(text)
+            if hit is not None:
+                self._recent.move_to_end(text)
+                return replace(hit, latency_ms=0)
+            speech = self._render(text)
+            self._recent[text] = speech
+            while len(self._recent) > CACHE_SIZE:
+                self._recent.popitem(last=False)
+            return speech
+
+    def warm_up(self) -> None:
+        """Synthesise one short phrase (not cached) so the first real reply doesn't pay onnxruntime's set-up."""
+        with self._lock:
+            self._render("Very good.")
 
 
 def to_ogg_opus(pcm: np.ndarray, rate: int, bitrate: int = 32_000) -> bytes:

@@ -13,6 +13,7 @@ request handler; nothing in this module is reachable from the scheduler.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -127,7 +128,24 @@ class VoiceHandler:
             return None
 
     async def handle_mic(self, wav: bytes, has_speaker: bool) -> MicResult:
-        """One request from the laptop mic. The caller wraps this in ``speech_allowed()``."""
+        """One request from the laptop mic. The caller wraps this in ``speech_allowed()``.
+
+        Latency: the owner is waiting at the speaker, so independent steps overlap. The
+        "Heard" note goes to Discord while Alfred thinks, and the laptop's WAV is synthesised
+        while the reply (and its voice message) go to Discord. Discord still shows them in
+        order: Heard, reply, voice message. Tasks inherit the request's context, so the
+        :func:`speech_allowed` mark carries into them.
+
+        Args:
+            wav: The recorded request (untrusted bytes; only the voice container decodes them).
+            has_speaker: Whether the listener can play a reply locally.
+
+        Returns:
+            What was heard, the reply text, the WAV to play (if any) and whether Alfred asked a question.
+
+        Raises:
+            SpeakingNotAllowed: If called outside :func:`speech_allowed`.
+        """
         text = await self.transcribe(wav)
         self.audit.record("voice_request", "owner", via="mic", bytes=len(wav), understood=bool(text))
         if text is None:
@@ -135,22 +153,71 @@ class VoiceHandler:
         if not text:
             reply = Reply(f"I'm afraid I didn't catch that, {self.alfred.address}.")
         else:
-            if self.discord:
-                await self.discord.send_text(f"🎙 Heard: {text}")
-            reply = await self.alfred.respond(text, channel="voice")
-            if self.discord:
-                await self.discord.send_reply(reply)
+            heard = asyncio.ensure_future(self.discord.send_text(f"🎙 Heard: {text}")) if self.discord else None
+            try:
+                reply = await self.alfred.respond(text, channel="voice")
+            finally:
+                if heard is not None:
+                    await heard          # surfaces a send failure, and keeps "Heard" before the reply
         local, to_discord = outputs(self.audio_output, has_speaker)
-        wav_out = None
-        if local:
-            audio = await self.speak(spoken_text(reply), "wav")
-            wav_out = audio.data if audio else None
-        if to_discord and self.discord and text:
-            audio = await self.speak(spoken_text(reply), "ogg")
-            if audio:
-                await self.discord.send_voice(audio)
-        return MicResult(text, reply.text, wav_out, follow_up=bool(text) and asks_question(spoken_text(reply)))
+        spoken = spoken_text(reply)
+
+        async def laptop() -> bytes | None:
+            audio = await self.speak(spoken, "wav") if local else None
+            return audio.data if audio else None
+
+        async def discord() -> None:
+            if not (self.discord and text):
+                return
+            await self.discord.send_reply(reply)
+            if to_discord:
+                audio = await self.speak(spoken, "ogg")
+                if audio:
+                    await self.discord.send_voice(audio)
+
+        wav_out, _ = await asyncio.gather(laptop(), discord())
+        return MicResult(text, reply.text, wav_out, follow_up=bool(text) and asks_question(spoken))
 
 
-__all__ = ["VoiceHandler", "MicResult", "wants_speech", "outputs", "spoken_text", "asks_question",
+    async def handle_talk(self, audio: bytes) -> "TalkResult":
+        """One request from the talk page (the phone is both mic and speaker). Caller wraps in ``speech_allowed()``.
+
+        Raises:
+            SpeakingNotAllowed: If called outside :func:`speech_allowed`.
+
+        The page shows the conversation itself, so nothing is mirrored to Discord, except a reply
+        with cards (a recipe, an approval), whose buttons only exist in Discord.
+        """
+        text = await self.transcribe(audio)
+        self.audit.record("voice_request", "owner", via="talk", bytes=len(audio), understood=bool(text))
+        if text is None:
+            return TalkResult("", f"My hearing has failed me, {self.alfred.address}. The voice service isn't answering.")
+        if not text:
+            reply = Reply(f"I'm afraid I didn't catch that, {self.alfred.address}.")
+        else:
+            reply = await self.alfred.respond(text, channel="voice")
+        in_discord = bool(reply.cards and self.discord)
+
+        async def cards() -> None:
+            if in_discord and self.discord:
+                await self.discord.send_reply(reply)
+
+        # The cards go to Discord while the reply is synthesised: the owner is waiting for the audio.
+        audio_out, _ = await asyncio.gather(self.speak(spoken_text(reply), "wav"), cards())
+        return TalkResult(text, reply.text, audio_out.data if audio_out else None,
+                          follow_up=bool(text) and asks_question(spoken_text(reply)), details_in_discord=in_discord)
+
+
+@dataclass
+class TalkResult:
+    """What ``/talk/ask`` returns to the talk page."""
+
+    heard: str
+    reply: str
+    wav: bytes | None = None
+    follow_up: bool = False
+    details_in_discord: bool = False
+
+
+__all__ = ["VoiceHandler", "MicResult", "TalkResult", "wants_speech", "outputs", "spoken_text", "asks_question",
            "SpeakingNotAllowed"]

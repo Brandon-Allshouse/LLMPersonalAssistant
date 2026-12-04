@@ -56,6 +56,7 @@ class Approvals:
 
     @staticmethod
     def _row(r: Any) -> Approval:
+        """Build an :class:`Approval` from a database row (params are stored as JSON)."""
         return Approval(id=r["id"], action=r["action"], params=json.loads(r["params"]), reason=r["reason"],
                         requested_by=r["requested_by"], created=r["created"], status=r["status"])
 
@@ -88,16 +89,29 @@ class Approvals:
         return next((a for a in self.pending() if a.action == action and a.params == params), None)
 
     def pending(self) -> list[Approval]:
-        """Pending, unexpired approvals (for the status page)."""
-        rows = self._db.query("SELECT id FROM approvals WHERE status = 'pending' ORDER BY id")
-        return [a for a in (self.get(r["id"]) for r in rows) if a and a.status == "pending"]
+        """Pending, unexpired approvals (for the status page and de-duplication).
+
+        Two statements regardless of how many are pending: expire the stale
+        ones in bulk, then read the rest.
+        """
+        self._db.execute("UPDATE approvals SET status = 'expired' WHERE status = 'pending' AND created < ?",
+                         (self._clock() - TTL_S,))
+        rows = self._db.query("SELECT * FROM approvals WHERE status = 'pending' ORDER BY id")
+        return [self._row(r) for r in rows]
 
     def describe(self, a: Approval) -> str:
         """Human description of the proposed action."""
         return self._actions.describe(a.action, a.params)
 
     async def decide(self, aid: int, approve: bool) -> str:
-        """Approve (and run) or deny. Returns a short message for the owner."""
+        """Approve (and run) or deny.
+
+        Security: the caller must already have checked that the owner pressed
+        the button. Params are re-validated against the allowlist when run.
+
+        Returns:
+            A short message for the owner; never exception details.
+        """
         a = self.get(aid)
         if a is None:
             return "That request no longer exists."

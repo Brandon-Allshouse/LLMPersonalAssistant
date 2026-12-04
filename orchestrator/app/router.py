@@ -101,6 +101,11 @@ _SHOPPING_TOOLS = [
 ]
 
 
+def _is_int(value: Any) -> bool:
+    """True for a real integer from tool input (``bool`` is an ``int`` subclass, so it is excluded)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def render_persona(template: str, owner: dict[str, Any]) -> str:
     """Fill ``{owner_name}`` / ``{address_as}`` in skill.md (plain replace, no format())."""
     return (template.replace("{owner_name}", str(owner.get("owner_name", "the owner")))
@@ -254,7 +259,7 @@ class Alfred:
             return ok({"reminders": [describe(r) for r in self.reminders.upcoming()] or "none"})
         if name == "cancel_reminder" and self.reminders:
             rid = args.get("id")
-            if not isinstance(rid, int):
+            if not _is_int(rid):
                 return "id must be an integer from list_reminders.", True
             done = self.reminders.cancel(rid)
             self._audit.record("reminder_cancelled" if done else "reminder_cancel_failed", "owner", id=rid)
@@ -271,12 +276,12 @@ class Alfred:
                        "from_config": list(self.owner.get("food_preferences") or [])})
         if name == "forget_preference" and self.prefs:
             pid = args.get("id")
-            if not isinstance(pid, int):
+            if not _is_int(pid):
                 return "id must be an integer from list_preferences.", True
             return ok({"forgotten": self.prefs.remove(pid), "id": pid})
         if name == "email_digest" and self.inbox:
             hours = args.get("hours", 24)
-            hours = hours if isinstance(hours, int) and 1 <= hours <= 336 else 24
+            hours = hours if _is_int(hours) and 1 <= hours <= 336 else 24
             return ok(self.inbox.digest(hours))
         if name == "shopping_list_add" and self.shopping:
             items = args.get("items")
@@ -305,11 +310,15 @@ class Alfred:
         if not isinstance(task_type, str) or not isinstance(payload, dict):
             return "task_type must be a string and payload an object.", True
         # Agents are stateless; Alfred keeps any state they hand back (e.g. the
-        # email agent's last-seen UID) and passes it in next time.
+        # email agent's last-seen UID) and passes it in next time. State is
+        # Alfred's alone: a "state" the model put in the payload is dropped, so
+        # injected text can't rewind the email agent into re-reading (and
+        # re-paying to triage) old mail.
+        payload = {k: v for k, v in payload.items() if k != "state"}
         state_key = f"state:{agent}:{task_type}"
         saved = self._db.get(state_key)
         if saved:
-            payload = {**payload, "state": json.loads(saved)}
+            payload["state"] = json.loads(saved)
         ctx = self.task_context(agent)
         provider = self.upstream_providers.get(agent)
         if provider is not None:
@@ -474,8 +483,10 @@ class Alfred:
         reply = ""
         try:
             for _ in range(MAX_MODEL_ROUNDS):
+                # cache_tail: the next tool round, and the owner's next message,
+                # replay this exact prefix, so caching the tail pays for itself.
                 res = await self._gateway.complete("alfred", tier=self._tier, system=self._system,
-                                                   messages=messages, tools=tools or None)
+                                                   messages=messages, tools=tools or None, cache_tail=True)
                 calls = [b for b in res.content if b.get("type") == "tool_use"]
                 if res.stop_reason != "tool_use" or not calls:
                     reply = res.text.strip()

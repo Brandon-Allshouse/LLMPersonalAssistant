@@ -27,6 +27,7 @@ from typing import Any
 import httpx
 import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 
 log = logging.getLogger("alfred.dockerproxy")
 
@@ -63,14 +64,31 @@ def summarize(containers: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def build_app(token: str, transport: httpx.AsyncBaseTransport) -> FastAPI:
-    """Build the proxy around a transport to the Docker API (a unix socket in production)."""
+    """Build the proxy around a transport to the Docker API (a unix socket in production).
+
+    Args:
+        token: ``DOCKER_PROXY_TOKEN``; every route except ``/health`` needs it as a bearer token.
+        transport: httpx transport to the Docker API (a mock in tests).
+
+    Returns:
+        The FastAPI app with exactly the four operations in the module docstring.
+        Security: no caller input ever reaches a Docker URL except a service name
+        matched against ``SERVICE_RE`` and then looked up in Docker's own answer.
+    """
     app = FastAPI(title="alfred-docker-proxy", docs_url=None, redoc_url=None, openapi_url=None)
     docker = httpx.AsyncClient(base_url=DOCKER, transport=transport, timeout=60)
 
     def require_token(authorization: str | None = Header(default=None)) -> None:
-        given = (authorization or "").removeprefix("Bearer ")
-        if not authorization or not hmac.compare_digest(given.encode(), token.encode()):
+        # Exactly "Bearer <token>", compared in constant time.
+        if not authorization or not authorization.startswith("Bearer ") or not hmac.compare_digest(
+                authorization[len("Bearer "):].encode(), token.encode()):
             raise HTTPException(status_code=401, detail="unauthorized")
+
+    @app.exception_handler(httpx.HTTPError)
+    async def docker_down(_request: Any, exc: httpx.HTTPError) -> JSONResponse:
+        # Socket missing, daemon restarting, timeout: a clean 502, not a 500 with a traceback in the log.
+        log.warning("docker API unreachable", extra={"error": type(exc).__name__})
+        return JSONResponse({"detail": "docker unavailable"}, status_code=502)
 
     async def _get(path: str, **params: Any) -> Any:
         r = await docker.get(path, params=params)

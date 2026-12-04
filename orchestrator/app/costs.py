@@ -121,13 +121,18 @@ class UsageTracker:
                 "monthly_usd_cap": self._budget.get("global", {}).get("monthly_usd")}
 
     # -------------------------------------------------------------- enforcement
-    def _limits(self, caller: str) -> list[tuple[str, float, float]]:
-        """(label, used, cap) for every cap that applies to ``caller``."""
+    def _limits(self, caller: str, daily_usd: float = 0.0) -> list[tuple[str, float, float]]:
+        """(label, used, cap) for every cap that applies to ``caller``.
+
+        ``daily_usd`` is the caller's own manifest cap (``budget_usd_per_day``); 0 adds none.
+        """
         mine, glob, g = self.caller_today(caller), self.global_totals(), self._budget.get("global") or {}
         caps = self.caps_for(caller)
         out = []
         if "daily_calls" in caps:
             out.append((f"{caller} daily calls", mine["calls"], caps["daily_calls"]))
+        if daily_usd > 0:
+            out.append((f"{caller} daily spend ($)", mine["usd"], daily_usd))
         if "daily_tokens" in caps:
             out.append((f"{caller} daily tokens", mine["tokens"], caps["daily_tokens"]))
         if "daily_calls" in g:
@@ -144,14 +149,18 @@ class UsageTracker:
             self._db.put(key, "sent")
             await self._notify(text)
 
-    async def check(self, caller: str) -> None:
+    async def check(self, caller: str, daily_usd: float = 0.0) -> None:
         """Refuse the call if any cap is already reached.
+
+        Args:
+            caller: ``alfred`` or an agent name.
+            daily_usd: The agent manifest's ``budget_usd_per_day`` (0 = none).
 
         Raises:
             BudgetExceeded: With the name of the cap that was hit.
         """
         day, month = self._periods()
-        for label, used, cap in self._limits(caller):
+        for label, used, cap in self._limits(caller, daily_usd):
             if cap is not None and used >= cap:
                 period = month if "monthly" in label else day
                 await self._alert_once(f"alert:cap:{label}:{period}",
@@ -159,8 +168,11 @@ class UsageTracker:
                                        f"Model calls for this are paused until the cap resets.")
                 raise BudgetExceeded(label)
 
-    async def record(self, caller: str, model: str, usage: Usage) -> float:
-        """Store one call's usage, send threshold alerts, and return its USD cost."""
+    async def record(self, caller: str, model: str, usage: Usage, daily_usd: float = 0.0) -> float:
+        """Store one call's usage, send threshold alerts, and return its USD cost.
+
+        ``daily_usd`` is the caller's manifest cap, as in :meth:`check`.
+        """
         usd = cost_usd(model, usage, self._prices)
         day, month = self._periods()
         self._db.execute(
@@ -169,7 +181,7 @@ class UsageTracker:
             (self._clock(), day, month, caller, model, usage.input_tokens, usage.output_tokens,
              usage.cache_read_tokens, usage.cache_write_tokens, usd))
         frac = float(self._budget.get("alert_at_fraction", 0.8))
-        for label, used, cap in self._limits(caller):
+        for label, used, cap in self._limits(caller, daily_usd):
             if cap and frac * cap <= used < cap:
                 period = month if "monthly" in label else day
                 await self._alert_once(f"alert:warn:{label}:{period}",

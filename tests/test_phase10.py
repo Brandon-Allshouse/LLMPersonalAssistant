@@ -94,7 +94,7 @@ def test_backup_roundtrip_and_tamper_detection(tmp_path: Path) -> None:
     bad = {**files, "config/owner.yaml": b"address_as: Attacker\n"}
     with pytest.raises(ValueError, match="checksum"):
         backup.read_archive(_archive(tmp_path, bad, good_manifest))
-    extra = {**files, "../../evil.sh": b"x"}
+    extra = {**files, "config/voice.yaml": b"x"}
     with pytest.raises(ValueError, match="doesn't match the manifest"):
         backup.read_archive(_archive(tmp_path, extra, good_manifest))
     with pytest.raises(ValueError, match="not a usable database"):
@@ -113,6 +113,125 @@ def test_snapshot_of_a_wal_database_opens_anywhere(tmp_path: Path) -> None:
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, check=True).stdout  # nosec B603
     con.close()
     assert backup.table_counts(out) == {"audit": 5}
+
+
+def _signed(files: dict[str, bytes]) -> dict:
+    """A manifest that matches ``files`` exactly, as an attacker crafting an archive could write."""
+    return {"format": 1, "created": "now", "includes_secrets": False, "tables": backup.table_counts(files["alfred.db"]),
+            "files": {k: {"bytes": len(v), "sha256": backup.sha256(v)} for k, v in files.items()}}
+
+
+@pytest.mark.parametrize("name", ["../../evil.sh", "/etc/cron.d/evil", "orchestrator/app/main.py",
+                                  "agents/../.env", "config/../../x.yaml", "agents/_template/.env", "alfred.db/x"])
+def test_restore_names_are_allowlisted_even_with_a_matching_manifest(tmp_path: Path, name: str) -> None:
+    """restore() writes entries to ROOT/<name>: a crafted but self-consistent archive must not escape."""
+    files = {"alfred.db": _db_bytes(), name: b"payload"}
+    with pytest.raises(ValueError, match="unexpected file name"):
+        backup.read_archive(_archive(tmp_path, files, _signed(files)))
+
+
+def test_archive_rejects_duplicates_malformed_manifests_and_bombs(tmp_path: Path, monkeypatch) -> None:
+    files = {"alfred.db": _db_bytes()}
+    good = _signed(files)
+    path = tmp_path / "dup.tar.gz"
+    with tarfile.open(path, "w:gz") as tar:
+        for name, data in [("manifest.json", json.dumps(good).encode()), ("alfred.db", files["alfred.db"]),
+                           ("alfred.db", _db_bytes(9))]:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="duplicate"):
+        backup.read_archive(path)
+    for bad in ({**good, "files": ["alfred.db"]}, {**good, "tables": None}, {**good, "format": 2}, [1, 2]):
+        with pytest.raises(ValueError):
+            backup.read_archive(_archive(tmp_path, files, bad))
+    no_db = {"config/owner.yaml": b"x: 1\n"}
+    with pytest.raises(ValueError, match="no alfred.db"):
+        backup.read_archive(_archive(tmp_path, no_db,
+                                     {**good, "files": {"config/owner.yaml": {"sha256": backup.sha256(b"x: 1\n")}}}))
+    monkeypatch.setattr(backup, "MAX_ARCHIVE_BYTES", 1000)
+    with pytest.raises(ValueError, match="too large"):
+        backup.read_archive(_archive(tmp_path, files))
+
+
+@pytest.fixture()
+def fake_root(tmp_path: Path, monkeypatch) -> Path:
+    """A throwaway repo root with config, secrets and a stubbed database snapshot (no Docker)."""
+    root = tmp_path / "repo"
+    for rel, text in {"config/owner.yaml": "address_as: Sir\n", "config/voice.yaml": "wake: {}\n",
+                      ".env": "STATUS_PAGE_TOKEN=x\n", "agents/email/.env": "IMAP_APP_PASSWORD=x\n",
+                      "agents/_template/.env": "NOT=me\n"}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text, encoding="utf-8")
+    monkeypatch.setattr(backup, "ROOT", root)
+    monkeypatch.setattr(backup, "snapshot_db", lambda: _db_bytes(4))
+    return root
+
+
+def test_create_then_verify_with_and_without_secrets(fake_root: Path, tmp_path: Path) -> None:
+    dest = tmp_path / "backups"
+    plain = backup.create(dest, keep=0, include_secrets=False)
+    manifest, files = backup.read_archive(plain)
+    assert set(files) == {"alfred.db", "config/owner.yaml", "config/voice.yaml"}, "no secrets by default"
+    assert manifest["tables"] == {"reminders": 4} and manifest["includes_secrets"] is False
+    secret = backup.create(dest, keep=0, include_secrets=True)
+    assert secret.name.endswith("-with-secrets.tar.gz")
+    _, files = backup.read_archive(secret)
+    assert {".env", "agents/email/.env"} <= set(files) and "agents/_template/.env" not in files
+    assert not list(dest.glob("*.tmp")), "no temp file left behind"
+    if sys.platform != "win32":
+        assert (secret.stat().st_mode & 0o777) == 0o600
+
+
+def test_create_prunes_only_beyond_keep(fake_root: Path, tmp_path: Path) -> None:
+    dest = tmp_path / "backups"
+    dest.mkdir()
+    for stamp in ("20200101-000000", "20200102-000000", "20200103-000000"):
+        (dest / f"alfred-backup-{stamp}.tar.gz").write_bytes(b"old")
+    (dest / "unrelated.txt").write_text("keep me")
+    new = backup.create(dest, keep=2, include_secrets=False)
+    assert sorted(p.name for p in dest.glob("alfred-backup-*.tar.gz")) == ["alfred-backup-20200103-000000.tar.gz",
+                                                                          new.name]
+    assert (dest / "unrelated.txt").exists()
+
+
+def test_restore_keeps_existing_files_and_restarts_orchestrator(fake_root: Path, tmp_path: Path, monkeypatch) -> None:
+    archive = backup.create(tmp_path / "b", keep=0, include_secrets=True)
+    (fake_root / "config" / "owner.yaml").write_text("address_as: Changed\n", encoding="utf-8")
+    (fake_root / "agents" / "email" / ".env").unlink()
+    calls: list[list[str]] = []
+
+    def fake_docker(args: list[str], data: bytes | None = None, timeout: int = 300) -> bytes:
+        calls.append(args)
+        if args[0] == "run":
+            raise RuntimeError("disk full")       # restoring the database fails...
+        return b""
+
+    monkeypatch.setattr(backup, "docker", fake_docker)
+    with pytest.raises(RuntimeError, match="disk full"):
+        backup.restore(archive, backup.VOLUME, overwrite_files=False)
+    assert calls[0] == ["compose", "stop", "orchestrator"] and calls[-1] == ["compose", "start", "orchestrator"], \
+        "...but the orchestrator is started again"
+    assert list((tmp_path / "b").glob("*.replaced-db.sqlite")), "a copy of the replaced database is kept"
+
+    calls.clear()
+    monkeypatch.setattr(backup, "docker", lambda args, data=None, timeout=300: calls.append(args) or b"")
+    backup.restore(archive, "alfred_restore_drill", overwrite_files=False)
+    assert [c[0] for c in calls] == ["run"], "a scratch volume never stops the live orchestrator"
+    assert (fake_root / "config" / "owner.yaml").read_text(encoding="utf-8") == "address_as: Changed\n"
+    assert (fake_root / "agents" / "email" / ".env").read_text(encoding="utf-8") == "IMAP_APP_PASSWORD=x\n"
+    if sys.platform != "win32":
+        assert ((fake_root / "agents" / "email" / ".env").stat().st_mode & 0o777) == 0o600
+    backup.restore(archive, "alfred_restore_drill", overwrite_files=True)
+    assert (fake_root / "config" / "owner.yaml").read_text(encoding="utf-8") == "address_as: Sir\n"
+
+
+def test_cli_needs_yes_and_reports_bad_archives_without_traceback(tmp_path: Path, capsys) -> None:
+    bad = tmp_path / "bad.tar.gz"
+    bad.write_bytes(b"not a tarball")
+    assert backup.main(["restore", str(bad)]) == 2
+    assert backup.main(["verify", str(bad)]) == 1
+    assert capsys.readouterr().out.strip().splitlines()[-1].startswith("ERROR:")
 
 
 # ------------------------------------------------------------------ Pi compose overlay
@@ -141,7 +260,9 @@ def test_bootstrap_is_strict_and_safe() -> None:
     assert 'id -u)" -ne 0' in BOOTSTRAP, "refuses to run as root"
     assert not re.search(r'echo[^\n]*\$\(?env_get (STATUS_PAGE_TOKEN|VOICE_API_TOKEN|DISCORD|ANTHROPIC)', BOOTSTRAP)
     assert "chmod 600 .env" in BOOTSTRAP
-    assert "tailscale serve --bg --https=443 http://127.0.0.1:8100" in BOOTSTRAP, "tailnet only; Alfred stays on localhost"
+    assert 'tailscale serve --bg --https=443 "http://127.0.0.1:$PORT"' in BOOTSTRAP, "tailnet only; Alfred stays on localhost"
+    assert "8100/health" not in BOOTSTRAP, "health check follows ORCHESTRATOR_PORT"
+    assert re.search(r"for f in \.env agents/\*/\.env; do .*chmod 600", BOOTSTRAP), "secret files 600 on every run"
     for setting in ("PROFILE pi", "AUDIO_OUTPUT discord", 'COMPOSE_FILE "docker-compose.yml:compose.pi.yml"'):
         assert f"env_set {setting}" in BOOTSTRAP
 
@@ -165,3 +286,42 @@ def test_bootstrap_treats_placeholder_values_as_missing() -> None:
               'STATUS_PAGE_TOKEN) echo tok;; VOICE_API_TOKEN) echo "";; esac; }\n' + block + 'echo "$MISSING"\n')
     out = subprocess.run([bash, "-c", script], capture_output=True, text=True, check=True).stdout.split()  # nosec B603
     assert out == ["DISCORD_BOT_TOKEN", "OWNER_DISCORD_ID", "VOICE_API_TOKEN"]
+
+
+def _bash() -> str:
+    import shutil
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash not available")
+    return bash
+
+
+def _env_helpers() -> str:
+    """The env_get/env_set helpers exactly as bootstrap.sh defines them."""
+    start = BOOTSTRAP.index("# Read KEY from .env")
+    return BOOTSTRAP[start:BOOTSTRAP.index("random_token()")]
+
+
+ENV_BEFORE = b"PROFILE=dev\nSTATUS_PAGE_TOKEN='quoted-secret'\nORCHESTRATOR_PORT=8111\n"
+
+
+def test_bootstrap_env_helpers_edit_in_place_and_dry_run_changes_nothing(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_bytes(ENV_BEFORE)
+    script = "\n".join(["set -euo pipefail", _env_helpers(),
+                        "DRY_RUN=1; env_set PROFILE pi", "cp .env dry.env",
+                        "DRY_RUN=0; env_set PROFILE pi; env_set AUDIO_GID 29",
+                        'echo "port=$(env_get ORCHESTRATOR_PORT) tok=$(env_get STATUS_PAGE_TOKEN) none=[$(env_get NOPE)]"',
+                        ""])
+    out = subprocess.run([_bash(), "-c", script], cwd=tmp_path, capture_output=True, text=True,  # nosec B603
+                         check=True).stdout
+    assert "port=8111 tok=quoted-secret none=[]" in out, "quotes stripped; a missing key is empty, not an error"
+    assert "[dry-run] .env: PROFILE=..." in out
+    assert (tmp_path / "dry.env").read_bytes() == ENV_BEFORE, "a dry run leaves .env alone"
+    assert env.read_bytes() == ENV_BEFORE.replace(b"PROFILE=dev", b"PROFILE=pi") + b"AUDIO_GID=29\n"
+
+
+def test_backup_script_is_strict_and_private() -> None:
+    text = (ROOT / "scripts" / "backup.sh").read_text(encoding="utf-8")
+    assert "set -euo pipefail" in text and "umask 077" in text
+    assert '--dest "${BACKUP_DIR:-$ROOT/data/backups}"' in text, "quoted: paths with spaces work"

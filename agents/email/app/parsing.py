@@ -16,6 +16,8 @@ from email.message import EmailMessage
 from html.parser import HTMLParser
 
 BODY_CHARS = 2000
+BULK_BODY_CHARS = 800
+_DELIM = re.compile(r"<\s*(/?)\s*email", re.I)
 KEYWORDS = re.compile(r"\b(order|ship|shipped|shipping|deliver|delivery|package|tracking|out for delivery|bill|invoice|"
                       r"payment|due|statement|receipt|autopay|overdue|refund|appointment|security|verify|password|"
                       r"sign[- ]in)\b", re.I)
@@ -95,11 +97,27 @@ def parse_message(uid: int, raw: bytes, headers_only: bool = False) -> Mail:
                 date=str(msg.get("Date", ""))[:40], body=clean_text(body), bulk=bulk)
 
 
+def neutralise(text: str) -> str:
+    """Defang anything that could open or close an ``<email>`` block (any case, stray spaces).
+
+    Security: untrusted mail text must not be able to end its own block and
+    start a forged one (``</EMAIL>``, ``< /email>`` and so on).
+    """
+    return _DELIM.sub(lambda m: "‹" + m.group(1) + "email", text)
+
+
 def to_prompt(mails: list[Mail]) -> str:
-    """The batched model input. Delimiters inside content are neutralised."""
+    """The batched model input: one ``<email id=...>`` block per mail.
+
+    Untrusted text cannot forge a delimiter (see :func:`neutralise`). Bulk mail
+    only reaches the model because of a shipping/billing keyword, and the facts
+    it needs sit near the top, so its body is cut to ``BULK_BODY_CHARS`` to keep
+    the call cheap.
+    """
     def esc(s: str) -> str:
-        return s.replace("<email", "‹email").replace("</email", "‹/email")
+        return neutralise(s)
 
     blocks = [f'<email id="{m.uid}" bulk="{"yes" if m.bulk else "no"}">\nFrom: {esc(m.sender)}\n'
-              f"Subject: {esc(m.subject)}\nDate: {esc(m.date)}\n\n{esc(m.body)}\n</email>" for m in mails]
+              f"Subject: {esc(m.subject)}\nDate: {esc(m.date)}\n\n"
+              f"{esc(m.body[:BULK_BODY_CHARS] if m.bulk else m.body)}\n</email>" for m in mails]
     return "Triage these emails.\n\n" + "\n\n".join(blocks)

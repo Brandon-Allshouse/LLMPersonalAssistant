@@ -2,24 +2,24 @@
 # Plain code only: Open-Meteo returns structured data, so no model call is
 # needed. Alfred turns the result into his own words.
 
-name: weather
+name: weather               # agent id; must match the folder name
 description: "Current weather and forecasts for the owner's location: conditions now, today/tomorrow/7-day forecast, whether it will rain (and when), and what to wear. On demand only."
-version: 1
-model_tier: none
-escalation_allowed: false
-task_types: [current, forecast, will_it_rain, what_to_wear]
-tools: [get_forecast]
-egress:
+version: 1                  # bump when behaviour changes
+model_tier: none            # none | small | strong (cheapest that works)
+escalation_allowed: false   # rerun once on strong when confidence < 0.6
+task_types: [current, forecast, will_it_rain, what_to_wear] # anything else gets out_of_scope
+tools: [get_forecast]       # only these can be registered (SDK allowlist)
+egress:                     # exact hosts via the egress proxy; [] = no internet
   - api.open-meteo.com      # free, no API key
-secrets: []
-proposed_actions: []
-schedule: []
-budget_usd_per_day: 0
-mem_limit: 128m
-output_schema: schema.json
+secrets: []                 # env var names read from this agent's own .env
+proposed_actions: []        # actions it may PROPOSE; Alfred runs them only after owner approval
+schedule: []                # cron entries Alfred triggers; agents never self-schedule
+budget_usd_per_day: 0       # gateway refuses model calls past this
+mem_limit: 128m             # container memory cap
+output_schema: schema.json  # JSON Schema every ok result must satisfy
 # Owner facts Alfred may share with this agent (least privilege).
 owner_context: [location, units, timezone]
-payload_schema:
+payload_schema:             # task payload shape: shown to Alfred's router, types/enums enforced by the SDK
   type: object
   properties:
     day:

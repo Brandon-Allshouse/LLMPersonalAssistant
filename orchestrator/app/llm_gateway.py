@@ -12,8 +12,20 @@ their own gateway token) and Alfred himself (routing and replies). The gateway:
 * turns Anthropic spend-limit / billing errors into one friendly owner alert;
 * optionally caches answers for agents that send a ``cache_key``.
 
-Cost settings: prompt caching is on (automatic, top-level ``cache_control``),
-and each tier sets thinking/effort (Haiku: thinking off, effort low).
+Cost settings (see ``shared/prompt-caching.md`` in the Claude API docs):
+
+* the system prompt always carries an explicit ``cache_control`` breakpoint, so
+  tools + system (rendered in that order) are a guaranteed cache read point
+  even when the conversation tail changes (Alfred's history window slides);
+* top-level automatic caching is added only for conversations that continue
+  (tool loops, multi-turn history). A one-shot agent prompt ends in unique
+  data that is never read back, so caching its tail would only pay the 1.25x
+  cache-write premium;
+* each tier sets thinking/effort (Haiku: thinking off, effort low).
+
+Security: the gateway is the only holder of the API key; callers never choose
+a model ID, only a tier clamped to their manifest. Error details from the
+Anthropic SDK are reduced to a short kind before anything reaches the owner.
 
 Backend: ``api`` (Anthropic API key). The spec's ``subscription`` backend
 (Claude Pro login through the Agent SDK) is not built: the Agent SDK docs say
@@ -23,6 +35,7 @@ third-party products must use API keys, not claude.ai login.
 from __future__ import annotations
 
 import collections
+import dataclasses
 import hashlib
 import json
 import logging
@@ -39,6 +52,7 @@ from .costs import BudgetExceeded, Notify, Usage, UsageTracker
 log = logging.getLogger("alfred.gateway")
 
 Tier = Literal["small", "strong"]
+MAX_ANSWER_CACHE = 256  # entries; answers are small, this just bounds memory
 
 
 class GatewayUnavailable(RuntimeError):
@@ -97,7 +111,9 @@ class LLMResult:
 class Backend(Protocol):
     """A model provider. Returns an Anthropic ``Message``-like object."""
 
-    async def create(self, **kwargs: Any) -> Any: ...
+    async def create(self, **kwargs: Any) -> Any:
+        """Send one ``messages.create`` request built by :class:`LLMGateway`."""
+        ...
 
 
 class AnthropicBackend:
@@ -140,6 +156,8 @@ def classify_error(exc: Exception) -> tuple[str, str]:
 # -------------------------------------------------------------------- gateway
 @dataclass
 class _RateWindow:
+    """Monotonic timestamps of one caller's calls in the last minute."""
+
     hits: collections.deque = field(default_factory=collections.deque)
 
 
@@ -191,6 +209,11 @@ class LLMGateway:
         return requested or manifest_tier
 
     def _check_rate(self, caller: str) -> None:
+        """Sliding one-minute window per caller.
+
+        Raises:
+            RateLimited: If ``caller`` already made ``rate_limit_per_minute`` calls.
+        """
         if caller == "alfred":
             return
         now, window = time.monotonic(), self._windows[caller].hits
@@ -202,18 +225,41 @@ class LLMGateway:
 
     def _build_kwargs(self, tier: str, system: str | None, messages: list[dict[str, Any]],
                       max_tokens: int | None, tools: list[dict[str, Any]] | None,
-                      json_schema: dict[str, Any] | None = None) -> dict[str, Any]:
+                      json_schema: dict[str, Any] | None = None,
+                      cache_tail: bool | None = None) -> dict[str, Any]:
+        """Build ``messages.create`` arguments for one call.
+
+        Args:
+            tier: ``small`` or ``strong`` (already clamped to the caller's manifest).
+            system: System prompt; sent as one text block with a cache breakpoint.
+            messages: Conversation, oldest first.
+            max_tokens: Requested cap; never above the tier's ``max_tokens``.
+            tools: Tool definitions (must be byte-stable between calls to cache).
+            json_schema: Optional structured-output schema.
+            cache_tail: Also cache the conversation tail (top-level automatic
+                caching). ``None`` means "only if the conversation continues":
+                tools are offered or there is earlier history.
+
+        Returns:
+            Keyword arguments for the backend.
+        """
         cfg = self.tier_config(tier)
         kwargs: dict[str, Any] = {
             "model": cfg["model"],
             "max_tokens": min(max_tokens or cfg["max_tokens"], cfg["max_tokens"]),
             "messages": messages,
-            # Automatic prompt caching: caches the longest stable prefix (system,
-            # tools, earlier turns). Prefixes under the model minimum just don't cache.
-            "cache_control": {"type": "ephemeral"},
         }
+        if cache_tail is None:
+            cache_tail = bool(tools) or len(messages) > 1
+        if cache_tail:
+            # Automatic caching: the breakpoint follows the newest block, so the
+            # next round of a tool loop (or the next turn) reads everything before it.
+            kwargs["cache_control"] = {"type": "ephemeral"}
         if system:
-            kwargs["system"] = system
+            # Explicit breakpoint on the stable prefix (tools render before system,
+            # so both are cached together). Prefixes under the model's minimum
+            # simply don't cache; there is no charge for the marker.
+            kwargs["system"] = [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
         if tools:
             kwargs["tools"] = tools
         if cfg.get("thinking"):
@@ -227,11 +273,48 @@ class LLMGateway:
             kwargs["output_config"] = output_config
         return kwargs
 
+    def _cache_get(self, ck: str) -> LLMResult | None:
+        """A still-fresh cached answer for key ``ck``; expired entries are dropped."""
+        hit = self._answer_cache.get(ck)
+        if hit is None:
+            return None
+        if hit[0] <= time.time():
+            self._answer_cache.pop(ck, None)
+            return None
+        return hit[1]
+
+    def _cache_put(self, ck: str, result: LLMResult) -> None:
+        """Store an answer, first evicting expired entries so the cache can't grow without bound."""
+        now = time.time()
+        for key in [k for k, (exp, _) in self._answer_cache.items() if exp <= now]:
+            del self._answer_cache[key]
+        if len(self._answer_cache) >= MAX_ANSWER_CACHE:
+            # Still full of live entries: drop the one closest to expiry.
+            del self._answer_cache[min(self._answer_cache, key=lambda k: self._answer_cache[k][0])]
+        self._answer_cache[ck] = (now + float(self._models.get("response_cache_ttl_s", 900)), result)
+
     async def complete(self, caller: str, *, tier: str, messages: list[dict[str, Any]],
                        system: str | None = None, max_tokens: int | None = None,
                        tools: list[dict[str, Any]] | None = None, cache_key: str | None = None,
-                       json_schema: dict[str, Any] | None = None) -> LLMResult:
+                       json_schema: dict[str, Any] | None = None, cache_tail: bool | None = None,
+                       daily_usd: float = 0.0) -> LLMResult:
         """Make one model call on behalf of ``caller``.
+
+        Args:
+            caller: ``alfred`` or the authenticated agent name (never taken from the request body).
+            tier: Effective tier (see :meth:`effective_tier`).
+            messages: Conversation, oldest first.
+            system: System prompt (kept byte-stable by callers so it caches).
+            max_tokens: Requested output cap; clamped to the tier.
+            tools: Tool definitions.
+            cache_key: Opt-in answer cache key; identical requests within
+                ``response_cache_ttl_s`` return the stored answer with no model call.
+            json_schema: Structured-output schema for the reply.
+            cache_tail: See :meth:`_build_kwargs`.
+            daily_usd: The agent manifest's ``budget_usd_per_day`` (0 = no per-agent dollar cap).
+
+        Returns:
+            The model's text and content blocks, usage and cost.
 
         Raises:
             GatewayUnavailable: No backend, spend limit/billing problem, or outage.
@@ -240,19 +323,20 @@ class LLMGateway:
         """
         if self._backend is None:
             raise GatewayUnavailable("no LLM backend configured")
-        self._check_rate(caller)
 
         ck = None
         if cache_key:
-            body = json.dumps([tier, system, messages, max_tokens, json_schema], sort_keys=True)
+            body = json.dumps([tier, system, messages, max_tokens, tools, json_schema], sort_keys=True, default=str)
             ck = f"{caller}:{cache_key}:{hashlib.sha256(body.encode()).hexdigest()}"
-            hit = self._answer_cache.get(ck)
-            if hit and hit[0] > time.time():
+            hit = self._cache_get(ck)
+            if hit is not None:
+                # A cached answer costs nothing, so it doesn't count against the rate limit.
                 self._audit.record("model_call", caller, cached=True, tier=tier)
-                return LLMResult(**{**hit[1].__dict__, "cached_answer": True})
+                return dataclasses.replace(hit, cached_answer=True)
 
-        await self._tracker.check(caller)
-        kwargs = self._build_kwargs(tier, system, messages, max_tokens, tools, json_schema)
+        self._check_rate(caller)
+        await self._tracker.check(caller, daily_usd)
+        kwargs = self._build_kwargs(tier, system, messages, max_tokens, tools, json_schema, cache_tail)
         try:
             resp = await self._backend.create(**kwargs)
         except anthropic.APIError as exc:
@@ -272,7 +356,7 @@ class LLMGateway:
         usage = Usage(input_tokens=u.input_tokens or 0, output_tokens=u.output_tokens or 0,
                       cache_read_tokens=getattr(u, "cache_read_input_tokens", 0) or 0,
                       cache_write_tokens=getattr(u, "cache_creation_input_tokens", 0) or 0)
-        usd = await self._tracker.record(caller, kwargs["model"], usage)
+        usd = await self._tracker.record(caller, kwargs["model"], usage, daily_usd)
         content = [_block_to_dict(b) for b in resp.content]
         text = "".join(b["text"] for b in content if b.get("type") == "text")
         self._audit.record("model_call", caller, model=kwargs["model"], tier=tier, usd=round(usd, 6),
@@ -282,7 +366,7 @@ class LLMGateway:
         result = LLMResult(text=text, content=content, stop_reason=resp.stop_reason, model=kwargs["model"],
                            usage=usage, usd=usd)
         if ck:
-            self._answer_cache[ck] = (time.time() + float(self._models.get("response_cache_ttl_s", 900)), result)
+            self._cache_put(ck, result)
         return result
 
 

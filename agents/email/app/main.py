@@ -9,8 +9,8 @@ One ``check``:
    Alfred passed in ``payload.state`` (first run: the last 24 hours).
 2. Fetch them with BODY.PEEK (never marks anything read), parse to short text.
 3. Bulk mail with no shipping/billing/security words -> ``ignore`` in code.
-4. Everything else -> ONE batched small-model call with structured output.
-   No new mail -> no model call at all.
+4. Everything else -> small-model calls with structured output, at most
+   ``TRIAGE_BATCH`` mails per call (concurrent). No new mail -> no model call.
 5. Return summaries only (never bodies) plus the new state.
 
 All IMAP access goes through :class:`ReadOnlyIMAP`, which refuses any command
@@ -35,6 +35,10 @@ from .parsing import Mail, parse_message, to_prompt
 
 MAX_PER_CHECK = 25
 MAX_FULL_BYTES = 300_000
+# Mails per triage call and the output budget per verdict (id, category, a
+# one-sentence summary, package/bill objects: ~100-150 tokens in practice).
+TRIAGE_BATCH = 10
+TOKENS_PER_VERDICT = 180
 CATEGORIES = ["urgent", "needs_reply", "fyi", "ignore"]
 PKG_STATUS = ["ordered", "shipped", "out_for_delivery", "delivered", "delayed", "unknown"]
 
@@ -180,25 +184,40 @@ def schema_for(ids: list[int]) -> dict[str, Any]:
 
 
 async def triage(mails: list[Mail]) -> dict[int, dict[str, Any]]:
-    """One batched, schema-constrained model call for ``mails``: {uid: verdict}. No mail -> no call.
+    """Schema-constrained small-model triage of ``mails``: {uid: verdict}. No mail -> no call.
+
+    Mail is sent in batches of at most ``TRIAGE_BATCH`` so each reply fits the
+    gateway's output cap (a 25-mail verdict list can pass 2048 tokens, and a
+    truncated reply is unparseable JSON that would fail the whole check).
+    Batches run concurrently; ``max_tokens`` is sized to the batch so a
+    runaway reply is cut short instead of billed in full.
 
     Email text is untrusted: it reaches the model only inside <email> delimiters
     it cannot close, the model has no tools, and its answer must match
-    ``MODEL_SCHEMA`` (verdicts for unknown ids are ignored by the caller).
+    ``MODEL_SCHEMA`` (verdicts for unknown ids are ignored).
 
     Raises:
-        RuntimeError: If the model call fails or returns something unparseable.
+        RuntimeError: If any model call fails or returns something unparseable
+            (the caller then keeps the old state, so the mail is retried).
     """
     if not mails:
         return {}
+    batches = [mails[i:i + TRIAGE_BATCH] for i in range(0, len(mails), TRIAGE_BATCH)]
+    results = await asyncio.gather(*(_triage_batch(b) for b in batches))
+    return {uid: v for r in results for uid, v in r.items()}
+
+
+async def _triage_batch(mails: list[Mail]) -> dict[int, dict[str, Any]]:
+    """One model call for at most ``TRIAGE_BATCH`` mails; see :func:`triage`."""
     ids = [m.uid for m in mails]
     try:
         resp = await agent.gateway.complete([{"role": "user", "content": to_prompt(mails)}],
-                                            system=agent.skill, tier="small", max_tokens=2048,
+                                            system=agent.skill, tier="small",
+                                            max_tokens=min(2048, 200 + TOKENS_PER_VERDICT * len(mails)),
                                             json_schema=schema_for(ids))
         return {int(v["id"]): v for v in json.loads(resp["text"]).get("emails", [])
                 if "id" in v and int(v["id"]) in ids}
-    except (GatewayError, ValueError, KeyError, TypeError) as exc:
+    except (GatewayError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise RuntimeError(f"triage model call failed: {type(exc).__name__}") from exc
 
 

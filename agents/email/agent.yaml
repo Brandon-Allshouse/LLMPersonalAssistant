@@ -4,26 +4,26 @@
 # runtime, smtplib deleted from the image, and a test that fails if any
 # mail-changing command word appears in the code. Only summaries leave.
 
-name: email
+name: email                 # agent id; must match the folder name
 description: "Read-only inbox. Task 'check': fetch new mail, sort it (urgent / needs_reply / fyi), extract packages and bills. Task 'search': find mail by sender or subject (e.g. American Express) over N days."
-version: 1
-model_tier: small
-escalation_allowed: false
-task_types: [check, search]
-tools: [fetch_new_mail, search_mail]
-egress:
+version: 1                  # bump when behaviour changes
+model_tier: small           # none | small | strong (cheapest that works)
+escalation_allowed: false   # rerun once on strong when confidence < 0.6
+task_types: [check, search] # anything else gets out_of_scope
+tools: [fetch_new_mail, search_mail] # only these can be registered (SDK allowlist)
+egress:                     # exact hosts via the egress proxy; [] = no internet
   - imap.gmail.com:993        # IMAPS only; must match IMAP_HOST
-secrets: [IMAP_HOST, IMAP_USER, IMAP_APP_PASSWORD]
-proposed_actions: []
-schedule:
+secrets: [IMAP_HOST, IMAP_USER, IMAP_APP_PASSWORD] # env var names read from this agent's own .env
+proposed_actions: []        # actions it may PROPOSE; Alfred runs them only after owner approval
+schedule:                   # cron entries Alfred triggers; agents never self-schedule
   - cron: "*/30 7-22 * * *"   # every 30 min, 7am-10pm owner time; Alfred triggers it
     task_type: check
-budget_usd_per_day: 0.10
-mem_limit: 192m
-output_schema: schema.json
+budget_usd_per_day: 0.10    # gateway refuses model calls past this
+mem_limit: 192m             # container memory cap
+output_schema: schema.json  # JSON Schema every ok result must satisfy
 # Owner facts Alfred may share with this agent (least privilege).
 owner_context: [timezone]
-payload_schema:
+payload_schema:             # task payload shape: shown to Alfred's router, types/enums enforced by the SDK
   type: object
   properties:
     query: { type: string, description: "search only: a sender or subject word, e.g. American Express" }

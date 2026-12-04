@@ -9,6 +9,7 @@ else waits for the briefing or a question. Items older than 14 days are pruned.
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -22,17 +23,38 @@ SCHEMA = [
         seen_at REAL NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, date TEXT NOT NULL,
         category TEXT NOT NULL, summary TEXT NOT NULL, package TEXT, bill TEXT)""",
     "CREATE UNIQUE INDEX IF NOT EXISTS email_items_key ON email_items(account, uidvalidity, uid)",
+    "CREATE INDEX IF NOT EXISTS email_items_seen ON email_items(seen_at)",
 ]
 
 
+# Discord markdown that could restyle an alert or hide a link behind innocent
+# text ("[your bank](https://evil.example)"). Escaped with a backslash.
+_MARKDOWN = re.compile(r"([\\*_~`|\[\]()<>#])")
+
+
+def plain(text: Any, limit: int = 300) -> str:
+    """Untrusted email text made safe to show in a Discord alert.
+
+    Whitespace (including newlines) is collapsed, the text is capped at
+    ``limit`` characters, and Discord markdown characters are escaped, so a
+    sender or a summary can't format the alert or disguise a link. Mentions are
+    already disabled bot-wide (``AllowedMentions.none()``).
+    """
+    flat = " ".join(str(text or "").split())[:limit]
+    return _MARKDOWN.sub(r"\\\1", flat)
+
+
 def alert_text(item: dict[str, Any]) -> str | None:
-    """The instant text alert for an item, or None if it should wait for the briefing."""
+    """The instant text alert for an item, or None if it should wait for the briefing.
+
+    Every field comes from an email (untrusted), so each is passed through :func:`plain`.
+    """
     pkg = item.get("package") or {}
     if item.get("category") == "urgent":
-        return f"📧 **Urgent email** from {item['from']}: {item['summary']}"
+        return f"📧 **Urgent email** from {plain(item['from'], 120)}: {plain(item['summary'])}"
     if pkg.get("status") == "out_for_delivery":
-        what = pkg.get("item") or item["subject"]
-        return f"📦 **Out for delivery** ({pkg.get('carrier') or 'carrier unknown'}): {what}"
+        what = plain(pkg.get("item") or item["subject"], 150)
+        return f"📦 **Out for delivery** ({plain(pkg.get('carrier'), 40) or 'carrier unknown'}): {what}"
     return None
 
 

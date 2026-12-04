@@ -15,7 +15,8 @@
 #   6. creates .env from .env.example if missing (random STATUS_PAGE_TOKEN and
 #      VOICE_API_TOKEN) and sets the Pi values: PROFILE=pi, AUDIO_OUTPUT=discord,
 #      COMPOSE_FILE (adds compose.pi.yml: the USB-mic listener), DOCKER_GID,
-#      AUDIO_GID; creates config/owner.yaml from the example if missing;
+#      AUDIO_GID; makes .env and agents/*/.env owner-only (600) on every run;
+#      creates config/owner.yaml from the example if missing;
 #   7. downloads and checksums the voice models, generates compose, builds, starts;
 #   8. publishes the status page to your tailnet only (tailscale serve), never the internet;
 #   9. installs a daily backup timer (scripts/backup.sh) if BACKUP_DIR is set.
@@ -26,6 +27,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 DRY_RUN="${DRY_RUN:-0}"
 BACKUP_DIR="${BACKUP_DIR:-}"
+USER="${USER:-$(id -un)}"   # unset in some sudo/cron contexts, and set -u would abort on it
 
 step() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -38,9 +40,9 @@ sudo_write() { if [ "$DRY_RUN" = 1 ]; then printf '[dry-run] write %s:\n' "$1"; 
 
 # Read KEY from .env (no expansion, quotes stripped). Never echoed.
 env_get() { [ -f .env ] && sed -n "s/^$1=//p" .env | tail -n 1 | sed 's/^["'\'']//; s/["'\'']$//' || true; }
-# Set KEY=VALUE in .env, replacing an existing line or appending one.
+# Set KEY=VALUE in .env, replacing an existing line or appending one. A dry run changes nothing, .env included.
 env_set() {
-  if [ "$DRY_RUN" = 1 ] && [ ! -f .env ]; then printf '[dry-run] .env: %s=...\n' "$1"; return; fi
+  if [ "$DRY_RUN" = 1 ]; then printf '[dry-run] .env: %s=...\n' "$1"; return; fi
   if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
 }
 random_token() { python3 -c 'import secrets; print(secrets.token_urlsafe(32))'; }
@@ -132,8 +134,12 @@ env_set AUDIO_OUTPUT discord
 env_set COMPOSE_FILE "docker-compose.yml:compose.pi.yml"
 DOCKER_GID_FOUND="$(stat -c %g /var/run/docker.sock 2>/dev/null || echo 0)"
 env_set DOCKER_GID "$DOCKER_GID_FOUND"
-env_set AUDIO_GID "$(getent group audio | cut -d: -f3 || echo 29)"
+AUDIO_GID_FOUND="$(getent group audio | cut -d: -f3 || true)"
+env_set AUDIO_GID "${AUDIO_GID_FOUND:-29}"
 [ -f config/owner.yaml ] || run cp config/owner.example.yaml config/owner.yaml
+# Secrets are owner-only on every run, not only when this script created the file.
+for f in .env agents/*/.env; do if [ -f "$f" ]; then run chmod 600 "$f"; fi; done
+PORT="$(env_get ORCHESTRATOR_PORT)"; PORT="${PORT:-8100}"
 
 MISSING=""
 for key in DISCORD_BOT_TOKEN OWNER_DISCORD_ID ANTHROPIC_API_KEY STATUS_PAGE_TOKEN VOICE_API_TOKEN; do
@@ -155,10 +161,10 @@ run .venv/bin/python tools/gen_compose.py
 run docker compose up -d --build
 if [ "$DRY_RUN" != 1 ]; then
   for _ in $(seq 1 60); do
-    if curl -fs "http://127.0.0.1:$(env_get ORCHESTRATOR_PORT || echo 8100)/health" >/dev/null 2>&1; then break; fi
+    if curl -fs "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
     sleep 3
   done
-  curl -fs "http://127.0.0.1:8100/health" >/dev/null || fail "Alfred did not become healthy: docker compose logs orchestrator"
+  curl -fs "http://127.0.0.1:$PORT/health" >/dev/null || fail "Alfred did not become healthy: docker compose logs orchestrator"
   echo "Alfred is up."
   docker compose exec -T voice-listener python -m voice.main --selftest || warn "voice listener selftest failed (is the USB mic plugged in?)"
 fi
@@ -167,7 +173,7 @@ fi
 step "Status page on your tailnet"
 if [ "$DRY_RUN" = 1 ] || tailscale status >/dev/null 2>&1; then
   # Alfred stays bound to 127.0.0.1; Tailscale serves it over HTTPS to your own devices only.
-  sudo_run tailscale serve --bg --https=443 http://127.0.0.1:8100
+  sudo_run tailscale serve --bg --https=443 "http://127.0.0.1:$PORT"
   echo "Status page: https://<this-pi>.<your-tailnet>.ts.net/status (only your tailnet devices can reach it)"
 else
   warn "Tailscale isn't logged in. Run: sudo tailscale up   then re-run this script"

@@ -110,7 +110,7 @@ def test_missing_dish_asks(mod) -> None:
 
 @pytest.mark.parametrize("prefs,terms", [
     (["no mushrooms"], ["mushroom"]),
-    (["I don't eat pork or shellfish"], ["pork", "shellfish"]),
+    (["I don't eat pork or shellfish"], ["pork", "bacon", "shellfish", "shrimp", "crab"]),
     (["allergic to peanuts"], ["peanut"]),
     (["vegetarian"], None),
 ])
@@ -120,4 +120,25 @@ def test_banned_terms(mod, prefs, terms) -> None:
     if terms is None:
         assert "chicken" in got and "beef" in got
     else:
-        assert got == sorted(terms)
+        assert set(terms) <= set(got), got
+
+
+@pytest.mark.parametrize("prefs,must,must_not", [
+    (["no dairy"], ["milk", "cheese", "butter"], []),
+    (["dairy-free"], ["milk", "cheese"], []),
+    (["Gluten free."], ["flour", "pasta"], []),
+    (["allergic to nuts"], ["peanut", "almond", "walnut"], ["nut"]),
+    (["pescatarian"], ["chicken", "beef"], ["salmon", "shrimp", "fish"]),
+    (["no red meat"], ["beef", "lamb", "bacon"], ["chicken"]),
+])
+def test_banned_terms_expand_categories(mod, prefs, must, must_not) -> None:
+    """A category word ("dairy", "nuts") must catch the ingredients it covers: an allergy can't slip through."""
+    got = importlib.import_module("app.prefs").banned_terms(prefs)
+    assert set(must) <= set(got) and not set(must_not) & set(got), got
+
+
+def test_nut_allergy_catches_almonds_not_nutmeg(mod) -> None:
+    prefs_mod = importlib.import_module("app.prefs")
+    terms = prefs_mod.banned_terms(["allergic to nuts", "no dairy"])
+    ings = [{"name": "ground nutmeg"}, {"name": "sliced almonds"}, {"name": "whole milk"}]
+    assert prefs_mod.conflicts(ings, terms) == ["sliced almonds", "whole milk"]

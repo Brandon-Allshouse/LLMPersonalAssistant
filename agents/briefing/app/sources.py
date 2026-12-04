@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 from typing import Any, Iterable
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
@@ -39,6 +40,22 @@ def check_url(url: str, allowed_hosts: Iterable[str]) -> str:
     return p.hostname
 
 
+_LINK_UNSAFE = re.compile(r"[\s<>()\[\]`]")
+
+
+def safe_link(link: str) -> str:
+    """``link`` if it is a plain https URL that can sit inside Discord markdown, else "".
+
+    Feed links are untrusted. The briefing renders them as ``[title](<link>)``,
+    so a link with spaces, brackets or angle brackets could break out of the
+    markdown, and a non-https scheme has no business in a briefing.
+    """
+    link = link.strip()
+    if not link.lower().startswith("https://") or _LINK_UNSAFE.search(link) or len(link) > 500:
+        return ""
+    return link
+
+
 def parse_feed(xml: bytes, source: str, limit: int = 3) -> list[dict[str, str]]:
     """Top ``limit`` items of an RSS 2.0 or Atom feed as {title, link, source}.
 
@@ -51,7 +68,7 @@ def parse_feed(xml: bytes, source: str, limit: int = 3) -> list[dict[str, str]]:
         raise SourceError(f"bad feed from {source}: {type(exc).__name__}") from exc
     out: list[dict[str, str]] = []
     for item in root.iter("item"):  # RSS
-        title, link = (item.findtext("title") or "").strip(), (item.findtext("link") or "").strip()
+        title, link = (item.findtext("title") or "").strip(), safe_link(item.findtext("link") or "")
         if title:
             out.append({"title": title[:300], "link": link[:500], "source": source})
         if len(out) >= limit:
@@ -59,7 +76,7 @@ def parse_feed(xml: bytes, source: str, limit: int = 3) -> list[dict[str, str]]:
     for entry in root.iter(f"{ATOM}entry"):  # Atom
         title = (entry.findtext(f"{ATOM}title") or "").strip()
         link_el = entry.find(f"{ATOM}link")
-        link = (link_el.get("href") if link_el is not None else "") or ""
+        link = safe_link((link_el.get("href") if link_el is not None else "") or "")
         if title:
             out.append({"title": title[:300], "link": link[:500], "source": source})
         if len(out) >= limit:

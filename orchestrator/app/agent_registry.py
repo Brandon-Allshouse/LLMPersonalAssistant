@@ -15,6 +15,7 @@ agent's output schema before anything else sees it.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -53,6 +54,9 @@ class AgentInfo:
     escalation_allowed: bool = False
     payload_schema: dict[str, Any] | None = None
     owner_context: list[str] = field(default_factory=lambda: ["address_as", "timezone"])
+    #: The manifest's daily model-spend cap in USD; 0 means no per-agent dollar cap
+    #: (agents with model_tier none can't call the model at all).
+    budget_usd_per_day: float = 0.0
     healthy: bool | None = None
     last_seen: float | None = None
     last_error: str | None = None
@@ -116,6 +120,7 @@ class AgentRegistry:
                 schedule=list(a.get("schedule", [])), escalation_allowed=bool(a.get("escalation_allowed")),
                 payload_schema=a.get("payload_schema"),
                 owner_context=list(a.get("owner_context", ["address_as", "timezone"])),
+                budget_usd_per_day=max(0.0, float(a.get("budget_usd_per_day") or 0.0)),
             )
             if old is not None:
                 info.healthy, info.last_seen, info.last_error, info.paused = (
@@ -127,11 +132,18 @@ class AgentRegistry:
         self.agents = new
         self.agent_subnet_pool = reg.get("agent_subnet_pool")
         self._task_secrets = {n: t["task_secret"] for n, t in tokens.items() if n in new}
-        self._gateway_tokens = {n: t["gateway_token"] for n, t in tokens.items() if n in new}
+        # Empty tokens are dropped so they can never authenticate anyone.
+        self._gateway_tokens = {n: t["gateway_token"] for n, t in tokens.items() if n in new and t.get("gateway_token")}
 
     # ---------------------------------------------------------------- tokens
     def agent_for_gateway_token(self, token: str) -> str | None:
-        """Return the agent owning ``token``, comparing every token in constant time."""
+        """Return the agent owning ``token``, comparing every token in constant time.
+
+        Security: every stored token is compared (no early exit) with
+        :func:`hmac.compare_digest`, and an empty token never matches.
+        """
+        if not token:
+            return None
         match = None
         for name, expected in self._gateway_tokens.items():
             if hmac.compare_digest(token.encode(), expected.encode()):
@@ -140,21 +152,29 @@ class AgentRegistry:
 
     # ---------------------------------------------------------------- health
     async def refresh_health(self) -> None:
-        """Poll ``GET /health`` on every agent and record the result."""
+        """Poll ``GET /health`` on every agent, concurrently, and record the result.
+
+        Concurrent so one hung agent (5 s timeout) doesn't delay the others' status.
+        """
         async with httpx.AsyncClient(timeout=5.0, trust_env=False, transport=self._transport) as client:
-            for info in self.agents.values():
-                try:
-                    r = await client.get(f"{info.url}/health")
-                    ok = r.status_code == 200 and r.json().get("agent") == info.name
-                    if ok and info.healthy is not True:
-                        log.info("agent healthy", extra={"agent": info.name})
-                    info.healthy, info.last_error = ok, None if ok else f"HTTP {r.status_code}"
-                    if ok:
-                        info.last_seen = time.time()
-                except (httpx.HTTPError, ValueError) as exc:
-                    if info.healthy is not False:
-                        log.warning("agent unreachable", extra={"agent": info.name, "error": type(exc).__name__})
-                    info.healthy, info.last_error = False, type(exc).__name__
+            await asyncio.gather(*(self._check_one(client, info) for info in list(self.agents.values())))
+
+    @staticmethod
+    async def _check_one(client: httpx.AsyncClient, info: AgentInfo) -> None:
+        """Poll one agent's ``/health``; never raises (failures mark it unhealthy)."""
+        try:
+            r = await client.get(f"{info.url}/health")
+            body = r.json() if r.status_code == 200 else {}
+            ok = r.status_code == 200 and isinstance(body, dict) and body.get("agent") == info.name
+            if ok and info.healthy is not True:
+                log.info("agent healthy", extra={"agent": info.name})
+            info.healthy, info.last_error = ok, None if ok else f"HTTP {r.status_code}"
+            if ok:
+                info.last_seen = time.time()
+        except (httpx.HTTPError, ValueError) as exc:
+            if info.healthy is not False:
+                log.warning("agent unreachable", extra={"agent": info.name, "error": type(exc).__name__})
+            info.healthy, info.last_error = False, type(exc).__name__
 
     # -------------------------------------------------------------- dispatch
     async def dispatch(
@@ -180,7 +200,11 @@ class AgentRegistry:
 
         req = TaskRequest(task_id=uuid.uuid4().hex, type=task_type, payload=payload or {},
                           context=context or TaskContext())
-        headers = {"Authorization": f"Bearer {self._task_secrets[name]}"}
+        secret = self._task_secrets.get(name)
+        if not secret:
+            # registry.json lists the agent but tokens.json has no secret: regenerate with gen_compose.
+            raise DispatchError(f"agent {name!r} has no task secret")
+        headers = {"Authorization": f"Bearer {secret}"}
         async with httpx.AsyncClient(timeout=self._timeout, trust_env=False, transport=self._transport) as client:
             try:
                 r = await client.post(f"{info.url}/task", json=req.model_dump(), headers=headers)

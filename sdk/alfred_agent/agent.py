@@ -9,6 +9,9 @@ two HTTP endpoints Alfred uses (spec section 7.5):
 Boundaries enforced here (not just in the prompt):
 
 * task types not listed in the manifest return ``out_of_scope``;
+* a ``payload`` whose fields break the manifest's ``payload_schema`` (wrong
+  type, value outside an enum or limit) is rejected with
+  ``needs_clarification`` before any handler code runs;
 * tools not listed in the manifest cannot be registered;
 * ``result`` must satisfy the agent's output schema, else ``error``;
 * a proposed action must be listed in ``proposed_actions``, else ``error``.
@@ -34,6 +37,24 @@ from .tools import ToolRegistry
 log = logging.getLogger("alfred_agent")
 
 TaskHandler = Callable[[TaskRequest], "TaskResult | Awaitable[TaskResult]"]
+
+
+def payload_errors(validator: jsonschema.Draft202012Validator, payload: dict[str, Any]) -> list[str]:
+    """Names of payload fields that break the manifest's ``payload_schema``.
+
+    Types, enums, lengths and ranges are enforced. ``required`` is not: the
+    router (a model) sometimes names a field differently, and every handler
+    already asks for clarification when something it needs is missing.
+
+    Args:
+        validator: Validator for the manifest's ``payload_schema``.
+        payload: The task payload from Alfred.
+
+    Returns:
+        Sorted, de-duplicated field paths (e.g. ``["day"]``); empty if valid.
+    """
+    return sorted({"/".join(map(str, e.path)) or "payload"
+                   for e in validator.iter_errors(payload) if e.validator != "required"})
 
 
 class Agent:
@@ -70,6 +91,8 @@ class Agent:
         self._task_secret = task_secret.encode()
         self._handlers: dict[str, TaskHandler] = {}
         self._output_validator = jsonschema.Draft202012Validator(self.manifest.output_schema)
+        self._payload_validator = (jsonschema.Draft202012Validator(self.manifest.payload_schema)
+                                   if self.manifest.payload_schema else None)
         self._app: FastAPI | None = None
 
     @classmethod
@@ -118,11 +141,33 @@ class Agent:
 
     # --------------------------------------------------------------- execution
     async def run_task(self, req: TaskRequest) -> TaskResponse:
-        """Run ``req`` through its handler and enforce the manifest on the result."""
+        """Run ``req`` through its handler and enforce the manifest on the result.
+
+        Args:
+            req: An authenticated, pydantic-validated task request.
+
+        Returns:
+            The :class:`TaskResponse` to send to Alfred. Never raises: handler
+            failures become ``status: error`` with a generic message, so no
+            internals (paths, server replies, secrets) leave the container.
+        """
         handler = self._handlers.get(req.type)
         if req.type not in self.manifest.task_types or handler is None:
             log.info("out of scope task", extra={"task_id": req.task_id, "type": req.type})
             return TaskResponse(task_id=req.task_id, status=TaskStatus.OUT_OF_SCOPE)
+
+        if self._payload_validator is not None:
+            # Reject a malformed payload at the boundary (CLAUDE.md: validate every
+            # external input). The reply names only the offending fields, never
+            # the values received.
+            bad = payload_errors(self._payload_validator, req.payload)
+            if bad:
+                log.warning("payload failed payload_schema",
+                            extra={"task_id": req.task_id, "type": req.type, "fields": bad[:5]})
+                return TaskResponse(task_id=req.task_id, status=TaskStatus.NEEDS_CLARIFICATION,
+                                    result={"question": f"The request had an invalid "
+                                                        f"{', '.join(bad[:5])}."},
+                                    confidence=1.0)
 
         try:
             out = handler(req)

@@ -34,13 +34,17 @@ class DockerClient:
                                        headers={"Authorization": f"Bearer {token}"})
 
     async def _call(self, method: str, path: str, timeout: float | None = None) -> Any:
+        """One request to the proxy; any failure becomes :class:`DockerUnavailable` (no details leak upward)."""
         try:
             r = await self._http.request(method, path, timeout=timeout or self._http.timeout)
         except httpx.HTTPError as exc:
             raise DockerUnavailable("docker proxy unreachable") from exc
         if r.status_code != 200:
             raise DockerUnavailable(f"docker proxy refused ({r.status_code})")
-        return r.json()
+        try:
+            return r.json()
+        except ValueError as exc:
+            raise DockerUnavailable("docker proxy sent a malformed reply") from exc
 
     async def containers(self) -> list[dict[str, Any]]:
         """Alfred's containers: service, name, state, health, status."""

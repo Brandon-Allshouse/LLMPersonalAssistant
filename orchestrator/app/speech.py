@@ -15,6 +15,7 @@ enforced here in code, not left to good intentions:
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import contextvars
 import logging
@@ -71,8 +72,16 @@ class SpeechClient:
     """
 
     def __init__(self, base_url: str, token: str, transport: httpx.AsyncBaseTransport | None = None) -> None:
-        self._http = httpx.AsyncClient(base_url=base_url, timeout=60, transport=transport,
+        # One long-lived client: keep-alive to the voice container saves a TCP handshake per call.
+        # A short connect timeout makes a stopped container fail in seconds, not after a minute;
+        # the read timeout still allows a long reply to be synthesised on a Pi.
+        self._http = httpx.AsyncClient(base_url=base_url, transport=transport,
+                                       timeout=httpx.Timeout(60, connect=5),
                                        headers={"Authorization": f"Bearer {token}"})
+
+    async def aclose(self) -> None:
+        """Close the pooled connections (at shutdown)."""
+        await self._http.aclose()
 
     async def transcribe(self, audio: bytes) -> str:
         """Speech -> text. Works with WAV and with Discord's OGG/Opus voice notes.
@@ -86,7 +95,12 @@ class SpeechClient:
             raise SpeechUnavailable("voice service unreachable") from exc
         if r.status_code != 200:
             raise SpeechUnavailable(f"speech-to-text refused ({r.status_code})")
-        body = r.json()
+        try:
+            body = r.json()
+            if not isinstance(body, dict):
+                raise ValueError("not an object")
+        except ValueError as exc:
+            raise SpeechUnavailable("speech-to-text sent a malformed answer") from exc
         log.info("transcribed", extra={"latency_ms": body.get("latency_ms"), "audio_s": body.get("audio_s")})
         return str(body.get("text", "")).strip()
 
@@ -106,8 +120,12 @@ class SpeechClient:
             raise SpeechUnavailable("voice service unreachable") from exc
         if r.status_code != 200:
             raise SpeechUnavailable(f"text-to-speech failed ({r.status_code})")
-        return Audio(r.content, fmt, float(r.headers.get("X-Audio-Duration", "0") or 0),
-                     base64.b64decode(r.headers.get("X-Waveform", "")))
+        try:
+            # Only OGG answers carry a waveform (Discord voice messages need it).
+            return Audio(r.content, fmt, float(r.headers.get("X-Audio-Duration", "0") or 0),
+                         base64.b64decode(r.headers.get("X-Waveform", ""), validate=True))
+        except (ValueError, binascii.Error) as exc:
+            raise SpeechUnavailable("text-to-speech sent malformed headers") from exc
 
     async def healthy(self) -> bool:
         """True if the voice container answers and has both models loaded."""

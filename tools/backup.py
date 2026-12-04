@@ -35,6 +35,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sqlite3
 import subprocess  # nosec B404 - fixed docker compose commands, no shell
 import sys
@@ -46,6 +47,14 @@ DEFAULT_DEST = ROOT / "data" / "backups"
 VOLUME = "alfred_orchestrator_data"
 CONFIG_FILES = ["config/owner.yaml", "config/voice.yaml"]
 FORMAT = 1
+# The only names an archive may hold. ``restore`` writes non-database entries to
+# ROOT/<name>, so anything else (``../``, absolute paths, other repo files) is
+# refused even when the manifest's checksums match: a hand-crafted archive must
+# not be able to write outside these few files.
+ALLOWED_NAME = re.compile(r"^(alfred\.db|config/(owner|voice)\.yaml|\.env|agents/[a-z][a-z0-9_]{1,30}/\.env)$")
+SECRET_NAME = re.compile(r"(^|/)\.env$")
+# Upper bound on what an archive may unpack to in memory (guards against a decompression bomb).
+MAX_ARCHIVE_BYTES = 1024 * 1024 * 1024
 
 # Runs inside the orchestrator container: consistent snapshot -> raw bytes on stdout.
 SNAPSHOT = ("import sqlite3, sys\n"
@@ -80,6 +89,7 @@ def docker(args: list[str], data: bytes | None = None, timeout: int = 300) -> by
 
 
 def sha256(data: bytes) -> str:
+    """Hex SHA-256 of ``data``."""
     return hashlib.sha256(data).hexdigest()
 
 
@@ -106,16 +116,39 @@ def snapshot_db() -> bytes:
     return data
 
 
+def _write_private(path: Path, data: bytes) -> None:
+    """Write ``data`` to ``path``, owner-only (0600) from the moment the file exists on POSIX."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+    if os.name == "posix":
+        os.chmod(path, 0o600)   # an existing file keeps its old mode through os.open
+
+
 def create(dest: Path, keep: int, include_secrets: bool) -> Path:
-    """Write a new backup archive into ``dest`` and prune old ones beyond ``keep``."""
+    """Write a new backup archive into ``dest`` and prune old ones beyond ``keep``.
+
+    Args:
+        dest: Folder for the archive (created if missing).
+        keep: Newest archives to keep in ``dest``; 0 keeps all.
+        include_secrets: Also store the root ``.env`` and every ``agents/*/.env``.
+
+    Returns:
+        The path of the new archive (mode 0600 on POSIX).
+
+    Raises:
+        RuntimeError: If the database snapshot can't be taken (orchestrator not running).
+        ValueError: If the snapshot isn't a sound database.
+    """
     files: dict[str, bytes] = {"alfred.db": snapshot_db()}
     for rel in CONFIG_FILES:
         if (ROOT / rel).exists():
             files[rel] = (ROOT / rel).read_bytes()
     if include_secrets:
         for p in [ROOT / ".env", *sorted(ROOT.glob("agents/*/.env"))]:
-            if p.exists():
-                files[p.relative_to(ROOT).as_posix()] = p.read_bytes()
+            rel = p.relative_to(ROOT).as_posix()
+            if p.exists() and ALLOWED_NAME.fullmatch(rel):   # only names verify/restore accept
+                files[rel] = p.read_bytes()
     manifest = {"format": FORMAT, "created": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
                 "includes_secrets": include_secrets, "tables": table_counts(files["alfred.db"]),
                 "files": {k: {"bytes": len(v), "sha256": sha256(v)} for k, v in files.items()}}
@@ -123,14 +156,15 @@ def create(dest: Path, keep: int, include_secrets: bool) -> Path:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     out = dest / f"alfred-backup-{stamp}{'-with-secrets' if include_secrets else ''}.tar.gz"
     tmp = out.with_suffix(".tmp")
-    with tarfile.open(tmp, "w:gz") as tar:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for name, data in [("manifest.json", json.dumps(manifest, indent=2).encode()), *files.items()]:
             info = tarfile.TarInfo(name)
             info.size, info.mode, info.mtime = len(data), 0o600, int(dt.datetime.now().timestamp())
             tar.addfile(info, io.BytesIO(data))
+    # Owner-only from creation: it holds your data (and maybe secrets); never briefly world-readable.
+    _write_private(tmp, buf.getvalue())
     os.replace(tmp, out)
-    if os.name == "posix":
-        out.chmod(0o600)   # owner-only: it holds your data (and maybe secrets)
     for old in sorted(dest.glob("alfred-backup-*.tar.gz"))[:-keep] if keep > 0 else []:
         old.unlink()
     return out
@@ -139,30 +173,52 @@ def create(dest: Path, keep: int, include_secrets: bool) -> Path:
 def read_archive(path: Path) -> tuple[dict, dict[str, bytes]]:
     """Open and fully verify an archive.
 
+    Nothing is extracted to disk here. Every entry must be a regular file whose
+    name is on the :data:`ALLOWED_NAME` allowlist, so a crafted archive (even
+    one with a matching manifest) can't make :func:`restore` write elsewhere.
+
+    Returns:
+        ``(manifest, files)``: the parsed manifest and ``{name: bytes}`` without the manifest.
+
     Raises:
-        ValueError: If the manifest is missing, a file is missing or extra, or a checksum doesn't match.
+        ValueError: If an entry isn't a regular file, has a name off the allowlist, repeats,
+            or the archive is too big; if the manifest is missing or malformed, a file is
+            missing or extra, a checksum doesn't match, or the database is unsound.
     """
     files: dict[str, bytes] = {}
+    total = 0
     with tarfile.open(path, "r:gz") as tar:
-        for m in tar.getmembers():
-            # Never extract to disk: names are only used as dictionary keys, so ../ tricks can't escape.
+        for m in tar:   # streamed, so the size cap applies before everything is decompressed
             if not m.isfile():
                 raise ValueError(f"unexpected entry {m.name!r}")
+            if m.name != "manifest.json" and not ALLOWED_NAME.fullmatch(m.name):
+                raise ValueError(f"unexpected file name {m.name!r}")
+            if m.name in files:
+                raise ValueError(f"duplicate entry {m.name!r}")
+            total += m.size
+            if total > MAX_ARCHIVE_BYTES:
+                raise ValueError("archive is too large to be an Alfred backup")
             f = tar.extractfile(m)
             files[m.name] = f.read() if f else b""
     if "manifest.json" not in files:
         raise ValueError("no manifest.json: not an Alfred backup")
     manifest = json.loads(files.pop("manifest.json"))
-    if manifest.get("format") != FORMAT:
-        raise ValueError(f"unknown backup format {manifest.get('format')!r}")
-    expected = manifest["files"]
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+        fmt = manifest.get("format") if isinstance(manifest, dict) else None
+        raise ValueError(f"unknown backup format {fmt!r}")
+    expected, tables = manifest.get("files"), manifest.get("tables")
+    if (not isinstance(expected, dict) or not isinstance(tables, dict)
+            or not all(isinstance(m, dict) and isinstance(m.get("sha256"), str) for m in expected.values())):
+        raise ValueError("malformed manifest")
     if set(expected) != set(files):
         raise ValueError(f"file list doesn't match the manifest: {sorted(set(expected) ^ set(files))}")
+    if "alfred.db" not in files:
+        raise ValueError("no alfred.db in the archive")
     for name, meta in expected.items():
         if sha256(files[name]) != meta["sha256"]:
             raise ValueError(f"{name}: checksum mismatch (corrupt or altered)")
     counts = table_counts(files["alfred.db"])
-    if counts != manifest["tables"]:
+    if counts != tables:
         raise ValueError("database contents don't match the manifest")
     return manifest, files
 
@@ -180,13 +236,23 @@ def volume_db(volume: str) -> bytes:
 
 
 def restore(path: Path, volume: str, overwrite_files: bool) -> None:
-    """Replace the live database (and missing config/secret files) from a verified archive."""
+    """Replace the live database (and missing config/secret files) from a verified archive.
+
+    Args:
+        path: The archive; fully verified by :func:`read_archive` before anything changes.
+        volume: Docker volume holding ``alfred.db`` (the live one stops/starts the orchestrator).
+        overwrite_files: Replace existing config/``.env`` files too (default: keep them).
+
+    Raises:
+        ValueError: If the archive fails verification (nothing is changed).
+        RuntimeError: If a docker command fails.
+    """
     manifest, files = read_archive(path)
     live = volume == VOLUME
     if live:
         try:
             safety = path.with_name(path.name.replace(".tar.gz", "") + ".replaced-db.sqlite")
-            safety.write_bytes(snapshot_db())
+            _write_private(safety, snapshot_db())   # your data: owner-only, like the archive
             print(f"  kept the current database as {safety.name}")
         except RuntimeError:
             print("  (orchestrator not running: no copy of the current database kept)")
@@ -204,7 +270,10 @@ def restore(path: Path, volume: str, overwrite_files: bool) -> None:
             print(f"  kept existing {name} (use --overwrite-files to replace it)")
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        if SECRET_NAME.search(name):
+            _write_private(target, data)    # secrets: owner-only, like bootstrap's chmod 600
+        else:
+            target.write_bytes(data)
         print(f"  restored {name}")
     print(f"  database restored: {sum(manifest['tables'].values())} rows in {len(manifest['tables'])} tables")
 

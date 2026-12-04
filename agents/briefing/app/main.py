@@ -2,7 +2,7 @@
 
 Alfred passes everything it gathered from other agents in ``context.upstream``
 (this agent never contacts them). This agent fetches only RSS headlines and
-today's calendar through the egress proxy, then makes ONE small-model call for
+today's calendar through the egress proxy (concurrently), then makes ONE small-model call for
 the spoken summary, a one-line overview and a suggested plan. The full text is
 assembled in code. If the model is unavailable, a plain briefing is still returned.
 """
@@ -15,7 +15,7 @@ import json
 import os
 from typing import Any
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -44,11 +44,26 @@ MODEL_SCHEMA = {
 
 
 async def _get(client: httpx.AsyncClient, url: str) -> bytes:
-    resp = await client.get(url, follow_redirects=False)
-    resp.raise_for_status()
-    if len(resp.content) > MAX_BYTES:
-        raise SourceError("response too large")
-    return resp.content
+    """GET ``url`` (already checked against the allowlist) and return at most ``MAX_BYTES``.
+
+    Redirects are not followed, so an allowed host can't bounce the request
+    elsewhere. The body is streamed and abandoned as soon as it passes the
+    cap, so a hostile or broken feed can't make the agent buffer it all.
+
+    Raises:
+        httpx.HTTPError: On transport failure or a non-2xx status.
+        SourceError: If the body is larger than ``MAX_BYTES``.
+    """
+    async with client.stream("GET", url, follow_redirects=False) as resp:
+        resp.raise_for_status()
+        if int(resp.headers.get("content-length") or 0) > MAX_BYTES:
+            raise SourceError("response too large")
+        buf = bytearray()
+        async for chunk in resp.aiter_bytes():
+            buf += chunk
+            if len(buf) > MAX_BYTES:
+                raise SourceError("response too large")
+    return bytes(buf)
 
 
 @agent.tool("fetch_headlines", description="Top headlines from the owner's RSS/Atom feeds (allowed hosts only).")
@@ -80,13 +95,44 @@ async def fetch_calendar(day: str, tz: str) -> list[dict[str, Any]]:
     return events_for_day(ics, dt.date.fromisoformat(day), tz)
 
 
+def _first(value: Any, n: int) -> list:
+    """The first ``n`` items of ``value`` if it is a list, else []."""
+    return value[:n] if isinstance(value, list) else []
+
+
 def _model_input(address: str, now: str, data: dict[str, Any], events: list, headlines: list) -> str:
-    """Compact JSON of everything the model may use (no URLs: it doesn't need them)."""
+    """Compact JSON of everything the model may use.
+
+    Cost control: no URLs (it doesn't need them), each list capped to what a
+    60-90 second briefing can mention, and no whitespace in the JSON. The full
+    lists still appear in the text, which is assembled in code.
+    """
+    mail = data.get("email") if isinstance(data.get("email"), dict) else None
+    if mail is not None:
+        mail = {"checked": mail.get("checked"), "urgent": _first(mail.get("urgent"), 8),
+                "needs_reply": _first(mail.get("needs_reply"), 5), "packages": _first(mail.get("packages"), 6),
+                "bills": _first(mail.get("bills"), 6)}
     return json.dumps({
-        "address_as": address, "now": now, "weather": data.get("weather"), "calendar": events,
-        "reminders": data.get("reminders", []), "email": data.get("email"), "health": data.get("health", []),
-        "headlines": [h["title"] for h in headlines],
-    }, ensure_ascii=False)
+        "address_as": address, "now": now, "weather": data.get("weather"), "calendar": events[:15],
+        "reminders": _first(data.get("reminders", []), 10), "email": mail,
+        "health": _first(data.get("health", []), 8), "headlines": [h["title"] for h in headlines],
+    }, ensure_ascii=False, separators=(",", ":"))
+
+
+def _now(value: Any, tz: str) -> dt.datetime:
+    """Alfred's ``upstream.now`` in the owner's zone; the clock if missing or malformed.
+
+    An unknown zone name falls back to UTC rather than failing the briefing.
+    """
+    try:
+        zone = ZoneInfo(tz)
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("UTC")
+    try:
+        now = dt.datetime.fromisoformat(str(value)) if value else dt.datetime.now(zone)
+    except ValueError:
+        now = dt.datetime.now(zone)
+    return now.replace(tzinfo=zone) if now.tzinfo is None else now.astimezone(zone)
 
 
 @agent.task("brief")
@@ -94,23 +140,36 @@ async def brief(req: TaskRequest) -> TaskResult:
     """Build the briefing from upstream data plus headlines and calendar."""
     up, owner = req.context.upstream, req.context.owner
     tz = str(up.get("timezone") or owner.get("timezone") or "UTC")
-    now = dt.datetime.fromisoformat(up["now"]) if up.get("now") else dt.datetime.now(ZoneInfo(tz))
+    now = _now(up.get("now"), tz)
+    tz = str(now.tzinfo)  # the zone actually used (UTC if Alfred sent an unknown name)
     address = str(owner.get("address_as") or "Sir")
     feeds = [str(f) for f in (owner.get("rss_feeds") or [])]
 
     notes: list[str] = []
     headlines: list[dict[str, str]] = []
-    if feeds:
-        try:
-            headlines, feed_notes = await agent.tools.call("fetch_headlines", {"feeds": feeds})
-            notes += feed_notes
-        except SourceError as exc:
-            notes.append(str(exc))
-    try:
-        events = await agent.tools.call("fetch_calendar", {"day": now.date().isoformat(), "tz": tz})
-    except (SourceError, httpx.HTTPError) as exc:
+
+    async def no_feeds() -> tuple[list, list]:
+        return [], []
+
+    # Feeds and calendar are independent: fetch them at the same time.
+    feed_res, cal_res = await asyncio.gather(
+        agent.tools.call("fetch_headlines", {"feeds": feeds}) if feeds else no_feeds(),
+        agent.tools.call("fetch_calendar", {"day": now.date().isoformat(), "tz": tz}),
+        return_exceptions=True)
+    if isinstance(feed_res, SourceError):
+        notes.append(str(feed_res))
+    elif isinstance(feed_res, BaseException):
+        raise feed_res
+    else:
+        headlines, feed_notes = feed_res
+        notes += feed_notes
+    if isinstance(cal_res, (SourceError, httpx.HTTPError)):
         events = []
-        notes.append(f"calendar unavailable ({type(exc).__name__})")
+        notes.append(f"calendar unavailable ({type(cal_res).__name__})")
+    elif isinstance(cal_res, BaseException):
+        raise cal_res
+    else:
+        events = cal_res
 
     overview, plan, speakable, confidence = "", [], "", 0.85
     try:

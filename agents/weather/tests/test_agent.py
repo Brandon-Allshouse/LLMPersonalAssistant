@@ -99,3 +99,30 @@ def test_missing_location_asks(load) -> None:
 
 def test_unknown_task_out_of_scope(load) -> None:
     assert _ask(load(fake_forecast()), "send_email")["status"] == "out_of_scope"
+
+
+def test_fetch_uses_cache_then_refetches_and_evicts_stale(load, monkeypatch) -> None:
+    """No network: httpx is given a mock transport. Fresh cache = no request; stale entries are dropped."""
+    import asyncio
+    import httpx
+    load(fake_forecast())
+    main = sys.modules["app.main"]
+    hits = []
+    real = httpx.AsyncClient
+
+    def fake(*a, **kw):
+        kw["transport"] = httpx.MockTransport(lambda req: (hits.append(req.url.host), httpx.Response(
+            200, json=fake_forecast()))[1])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(httpx, "AsyncClient", fake)
+    asyncio.run(main.get_forecast(40.0, -74.0, OWNER["units"]))
+    assert hits == [], "fresh cache answers without a request"
+    main._cache["stale"] = (time.time() - 1, {})
+    asyncio.run(main.get_forecast(10.0, 10.0, OWNER["units"]))
+    assert hits == ["api.open-meteo.com"] and "stale" not in main._cache
+
+
+def test_bad_day_enum_rejected_by_sdk(load) -> None:
+    r = _ask(load(fake_forecast()), "forecast", {"day": "someday"})
+    assert r["status"] == "needs_clarification" and "day" in r["result"]["question"]

@@ -444,6 +444,11 @@ class AlfredBot(discord.Client):
         guild_install = app_commands.allowed_installs(guilds=True, users=False)
 
         async def guard(interaction: discord.Interaction, name: str) -> bool:
+            """Owner-only gate for every slash command; anyone else gets a terse ephemeral refusal.
+
+            Security: this, not the DM-only context, is the access control (a
+            stranger can DM the bot too). Only the refused user's id is audited.
+            """
             if interaction.user.id != self.owner_id:
                 await interaction.response.send_message("This butler is in private service.", ephemeral=True)
                 self.audit.record("ignored_command", "discord", command=name, user_id=interaction.user.id)

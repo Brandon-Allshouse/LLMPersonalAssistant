@@ -16,8 +16,13 @@ import time
 
 _STD_ATTRS = set(vars(logging.makeLogRecord({}))) | {"message", "asctime"}
 
-# Bearer tokens, Discord bot tokens, Anthropic keys, generic key=value secrets.
+# Bearer tokens, Discord bot tokens, Anthropic keys, generic key=value secrets,
+# passwords in URLs (scheme://user:pass@host) and the secret part of private
+# calendar feed URLs (Google's .../private-<hex>/basic.ics), which an HTTP
+# error message would otherwise carry into the log verbatim.
 _PATTERNS = [
+    re.compile(r"(://)[^/\s:@]+:[^/\s@]+(?=@)"),
+    re.compile(r"(/private-)[A-Za-z0-9]{12,}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{20,}"),
     re.compile(r"sk-ant-[A-Za-z0-9_-]{10,}"),
@@ -26,7 +31,18 @@ _PATTERNS = [
 
 
 def redact(text: str) -> str:
-    """Return ``text`` with anything that looks like a credential masked."""
+    """Return ``text`` with anything that looks like a credential masked.
+
+    Args:
+        text: Any string about to be logged or stored in the audit log.
+
+    Returns:
+        The same text with each credential-shaped span replaced by
+        ``[REDACTED]`` (a leading label such as ``Bearer `` is kept).
+
+    Security: a best-effort backstop, not a substitute for never logging
+    secrets in the first place.
+    """
     for pat in _PATTERNS:
         text = pat.sub(lambda m: (m.group(1) if m.groups() else "") + "[REDACTED]", text)
     return text

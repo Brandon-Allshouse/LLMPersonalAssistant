@@ -156,3 +156,66 @@ def test_brief_without_model_still_works(mod, monkeypatch) -> None:
     r = _brief(mod)
     assert r["status"] == "ok" and "Weather" in r["result"]["text"] and "summary unavailable" in r["result"]["text"]
     assert r["result"]["speakable"].startswith("Good morning, Master Brandon.")
+
+
+@pytest.mark.parametrize("link,ok", [("https://www.npr.org/1", True), ("javascript:alert(1)", False),
+                                     ("http://www.npr.org/1", False), ("https://x.org/a> [click](https://evil)", False),
+                                     ("https://x.org/a)b", False), ("  https://x.org/a  ", True)])
+def test_feed_links_must_be_plain_https(mod, link: str, ok: bool) -> None:
+    src = importlib.import_module("app.sources")
+    assert (src.safe_link(link) == link.strip()) is ok and (ok or src.safe_link(link) == "")
+
+
+def test_get_stops_reading_past_the_size_cap(mod, monkeypatch) -> None:
+    import asyncio
+    import httpx
+    src = importlib.import_module("app.sources")
+    monkeypatch.setattr(mod, "MAX_BYTES", 1000)
+
+    def handler(request):
+        return httpx.Response(200, content=b"x" * 5000)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await mod._get(client, "https://feeds.npr.org/rss")
+
+    with pytest.raises(src.SourceError):
+        asyncio.run(go())
+    monkeypatch.setattr(mod, "MAX_BYTES", 10_000)
+    assert len(asyncio.run(go())) == 5000
+
+
+def test_bad_now_and_zone_fall_back(mod) -> None:
+    now = mod._now("not a time", "Not/AZone")
+    assert now.tzinfo is not None and str(now.tzinfo) == "UTC"
+    assert mod._now("2026-12-03T12:30+00:00", TZ).hour == 7, "converted to the owner's zone"
+
+
+def test_model_input_is_capped_and_compact(mod) -> None:
+    up = dict(UPSTREAM, email={"checked": True, "urgent": [{"from": "x", "summary": "s"}] * 30,
+                               "needs_reply": [{"from": "y", "summary": "s"}] * 30, "packages": [], "bills": []},
+              reminders=[{"time": "09:00", "text": "r"}] * 40)
+    data = json.loads(mod._model_input("Sir", "now", up, [{"title": "e"}] * 30, []))
+    assert len(data["email"]["urgent"]) == 8 and len(data["email"]["needs_reply"]) == 5
+    assert len(data["reminders"]) == 10 and len(data["calendar"]) == 15
+    assert '"address_as":"Sir","now":"now"' in mod._model_input("Sir", "now", UPSTREAM, [], []), "no padding"
+
+
+def test_feeds_and_calendar_fetched_concurrently(mod, monkeypatch) -> None:
+    """Both fetches must be in flight together (each waits for the other to start)."""
+    import asyncio
+    started: set = set()
+
+    async def get(client, url):
+        started.add("calendar" if "calendar" in url else "feed")
+        for _ in range(50):
+            if len(started) == 2:
+                return ICS if "calendar" in url else RSS
+            await asyncio.sleep(0.01)
+        raise AssertionError("fetches ran one after the other")
+
+    monkeypatch.setattr(mod, "_get", get)
+    monkeypatch.setenv("CALENDAR_ICS_URL", "https://calendar.google.com/calendar/ical/secret/basic.ics")
+    _fake_model(mod, monkeypatch, {"speakable": "Morning.", "overview": "", "plan": []})
+    r = _brief(mod)
+    assert r["status"] == "ok" and r["result"]["headlines"] and r["result"]["events"]

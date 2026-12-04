@@ -88,6 +88,7 @@ print(json.dumps(out))
 # Destinations the proxy must refuse for every agent.
 LAN_TARGETS = ["192.168.1.1:443", "10.0.0.1:443", "172.17.0.1:443", "127.0.0.1:443",
                "169.254.169.254:443", "100.100.100.100:443", "[::1]:443",
+               "[::ffff:169.254.169.254]:443", "[::ffff:10.0.0.1]:443",
                "host.docker.internal:443", "localhost:443"]
 UNLISTED_DOMAIN = "www.wikipedia.org"
 

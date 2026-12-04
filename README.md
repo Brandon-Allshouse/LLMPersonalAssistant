@@ -6,7 +6,8 @@ over Discord DMs and a wake-word microphone. It hands focused jobs to small, iso
 **Agents never talk to each other.** All data passes through Alfred.
 
 It is developed on a Windows laptop (Docker Desktop + WSL2) and deployed to a Raspberry Pi 5.
-The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the coding standards are in [`CLAUDE.md`](CLAUDE.md).
+The design spec (`PI_AGENT_SYSTEM_SPEC.md`) and the coding standards (`CLAUDE.md`) are kept locally and are not
+published in this repository; "spec section N" references below point into that spec.
 
 ## Build status
 
@@ -23,7 +24,7 @@ The full design is in [`PI_AGENT_SYSTEM_SPEC.md`](PI_AGENT_SYSTEM_SPEC.md); the 
 | 8 | Status page, caretaker (machine + container health, approved fixes), Docker proxy | ✅ done |
 | 9 | Hardening: gitleaks, pip-audit, bandit, live prompt-injection test, hardening tests | ✅ done |
 | 10 | Pi-ready: `bootstrap.sh`, arm64 images, USB-mic listener container, Tailscale, backups + restore drill (tested on the laptop; final run on the Pi) | ✅ done |
-| 11 | Optional: Discord voice channel | planned |
+| 11 | Live voice from your phone: the private "Talk to Alfred" page (over Tailscale) | ✅ done |
 
 ## Architecture
 
@@ -69,8 +70,12 @@ cd LLMPersonalAssistant
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap.ps1
 ```
 
-On first run the script creates `.env` from `.env.example` with a random `STATUS_PAGE_TOKEN` and creates
-`config/owner.yaml`. It then tells you which settings are still missing (by name only). Fill them in and run it again.
+The script is safe to re-run. It creates `.venv` with the host tooling and the voice listener's libraries; on first
+run it creates `.env` from `.env.example` with random `STATUS_PAGE_TOKEN` and `VOICE_API_TOKEN` values and creates
+`config/owner.yaml`. It then reports which settings are still missing (by name only: `DISCORD_BOT_TOKEN`,
+`OWNER_DISCORD_ID`, `ANTHROPIC_API_KEY`), downloads and checksums the voice models (~900 MB, first run only),
+generates the compose file and starts everything. Fill in the missing settings and run it again.
+`-NoStart` stops before `docker compose up`.
 
 Check it is running:
 
@@ -89,12 +94,13 @@ curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" http://127.0.0.1:8100/api/ag
       Enable the **Message Content intent** if needed. Invite the bot to a private server so DMs work. Copy **your**
       user ID (Developer Mode → right-click yourself → Copy User ID) into `OWNER_DISCORD_ID`.
 - [ ] Email: a Gmail address + **app password** (Google Account → Security → App passwords) in `agents/email/.env`.
-- [ ] Optional: a secret calendar ICS URL (Phase 6).
+- [ ] Optional: your Google Calendar's secret iCal address, as `CALENDAR_ICS_URL` in `agents/briefing/.env`.
 - [ ] `config/owner.yaml`: name, `address_as: "Master Brandon"`, timezone, **location**, RSS feeds, default servings, food preferences.
 - [ ] A microphone (the laptop's built-in mic array works for `dev`; a USB mic for the Pi) and laptop speakers.
 - [ ] Windows: Docker Desktop with WSL2, Python 3.11+, Git.
 - [ ] Pi: Tailscale, for remote access to the status page.
-- [ ] Optional: a cloud speech-to-text API key. Not needed: local Whisper meets the latency target (see Voice).
+- [ ] No cloud speech-to-text key is needed: local Whisper meets the latency target, and a cloud backend isn't built
+      (see Voice).
 
 **Secrets:** `.env`, `agents/*/.env`, `config/owner.yaml` and everything in `data/` are git-ignored. Keep copies of
 your `.env` files in a password manager. Only `.env.example` files, which hold placeholders, are committed.
@@ -157,7 +163,7 @@ text) runs outside any request and can't make a sound, and a test checks it.
 `AUDIO_OUTPUT` in `.env` picks where "Hey Alfred" replies are spoken: `local` (laptop speakers, the dev default),
 `discord` (a voice message; the Pi default) or `both`. With no speaker attached, Discord is used.
 
-**One-time setup on the laptop:**
+**One-time setup on the laptop** (`bootstrap.ps1` already does all of this; the manual steps are):
 
 ```powershell
 .venv\Scripts\pip install -r voice\requirements-native.txt   # wake word, mic and speaker libraries
@@ -166,7 +172,8 @@ text) runs outside any request and can't make a sound, and a test checks it.
 docker compose up -d --build                                     # starts the voice container
 ```
 
-Then add `VOICE_API_TOKEN` to `.env` (a random string, different from `STATUS_PAGE_TOKEN`) and start listening:
+`VOICE_API_TOKEN` in `.env` must be set (bootstrap generates it; otherwise use a random string of 24+ characters,
+different from `STATUS_PAGE_TOKEN`; while it's a placeholder `/api/voice` stays closed). Then start listening:
 
 ```powershell
 .venv\Scripts\python -m voice.main              # say "Hey Alfred, what's the weather?"
@@ -200,6 +207,36 @@ Without Discord, the local API works too:
 curl -H "Authorization: Bearer <STATUS_PAGE_TOKEN>" -H "Content-Type: application/json" `
      -d '{"text":"Good evening, Alfred"}' http://127.0.0.1:8100/api/ask
 ```
+
+## Talk to Alfred from your phone
+
+A private page for live spoken conversation, at `/talk` on the same address as the status page. Tap the button and
+speak; Alfred answers aloud, and when he asks you something he listens again straight away. With **Hands-free**
+on, he keeps listening after every answer until you go quiet. Replies with a recipe or an approval also go to
+Discord, where their buttons are.
+
+**Reach it from anywhere (Tailscale, free):**
+
+1. Install Tailscale on the computer running Alfred (the laptop now, the Pi later) and on your phone, signed in
+   to the same account. In the Tailscale admin console, turn on **MagicDNS** and **HTTPS certificates**.
+2. On the laptop, in an administrator PowerShell: `tailscale serve --bg --https=443 http://127.0.0.1:8100`
+   (on the Pi, `bootstrap.sh` does this). Alfred itself stays bound to 127.0.0.1; only your tailnet can reach it.
+3. On the phone, open `https://<computer-name>.<your-tailnet>.ts.net/talk`, sign in once with
+   `STATUS_PAGE_TOKEN` (paste it from your password manager), allow the microphone, and use **Add to Home Screen**.
+
+On the laptop itself, <http://127.0.0.1:8100/talk> works without Tailscale. HTTPS (or localhost) is required: phones
+only allow the microphone on secure pages. The laptop must be awake to answer; the Pi fixes that.
+
+**Why not a Discord voice channel?** Since March 2026 every Discord voice call is end-to-end encrypted (DAVE).
+Bots can speak, but hearing needs voice-receive support that discord.py doesn't have; the community forks that
+add it are unofficial and broke twice this year, and bots can't join DM calls at all. The talk page needs none of
+that. Revisit when an official library release supports DAVE receive.
+
+**Security:** the same login as the status page (HttpOnly, SameSite=Strict cookie); uploads also need a custom
+header that other websites can't send, so no other site can make your browser talk to Alfred; uploads are capped
+and decoded in the sandboxed voice container; a strict Content-Security-Policy allows only the page's own script
+(no inline code, nothing third-party); the microphone is allowed for this page only; replies are shown as text,
+never HTML. Spoken replies are still produced only in answer to you (the never-speak-unprompted rule).
 
 ## Status page and caretaker
 
@@ -237,8 +274,18 @@ Model calls go through Alfred's LLM gateway, which is tuned to be cheap:
 * **Claude Haiku 5.5 for almost everything**, including Alfred's own routing and replies, with thinking off and low
   effort (`config/models.yaml`). Sonnet 5.5 is used only by agents whose manifest asks for `model_tier: strong`.
 * **Prompt caching** on Alfred's fixed persona, tool list and recent turns. Follow-up messages cost roughly 5× less.
-* **Hard caps** in `config/budget.yaml`: $0.50/day and $5/month overall, plus per-agent daily call and token caps.
-  You get a Discord alert at 80% of any cap, and calls are refused at 100%.
+* **Hard caps** in `config/budget.yaml`, enforced by the gateway (`orchestrator/app/costs.py`) before every call:
+  * overall: `global.daily_usd` ($0.50), `global.monthly_usd` ($5.00) and `global.daily_calls` (300);
+  * per caller, per day: `daily_calls` and `daily_tokens` for `alfred` (his own routing and replies), for agents
+    listed under `agents:`, and `default_agent` for everyone else;
+  * `rate_limit_per_minute` (10) per agent (Alfred himself is exempt).
+
+  A Discord text alert goes out once when usage passes `alert_at_fraction` (80%) of any cap, and calls are refused
+  at 100% until the day or month rolls over (in your timezone). Dollar figures are computed from
+  `prices_usd_per_mtok` in `config/models.yaml`; keep those in step with Anthropic's prices. The **Console
+  spending limit** on your API key is the backstop if anything here is misconfigured. Each agent manifest's
+  `budget_usd_per_day` is enforced too: the gateway refuses that agent's model calls once its spend today
+  reaches it (0 means no per-agent dollar cap).
 * Agents with a `cache_key` get repeated answers from a 15-minute gateway cache instead of a new model call.
 * **Cards instead of retyping:** a recipe is formatted by code; the model gets a summary and writes one or two
   sentences, which keeps output tokens low.
@@ -267,7 +314,7 @@ location, the recipes agent your food preferences, neither gets the other). Give
 so the right fields are sent.
 
 `agent.yaml` is the **only** source of truth for an agent's permissions: task types, tools, egress domains, secrets,
-model tier, budget and proposed actions. The SDK refuses to register a tool the manifest doesn't list. Alfred only sends
+model tier and proposed actions. (Spending caps live in `config/budget.yaml`; see Cost.) The SDK refuses to register a tool the manifest doesn't list. Alfred only sends
 the task types it declares, and validates every result against the agent's `schema.json`.
 
 **Never hand-edit** `docker-compose.yml`, `egress-proxy/generated/rules.conf` or `config/subnets.lock.yaml`. They are
@@ -287,9 +334,10 @@ agents/_template/       what new_agent.py copies
 agents/echo/            Phase 1 sample agent
 voice/                  speech server (voice container) + native listener (wake word, mic, speakers)
 dockerproxy/            the only holder of the Docker socket: four fixed operations
-orchestrator/app/templates/  status page (Jinja2, autoescaped)
+orchestrator/app/templates/  status page (Jinja2, autoescaped) and talk/ (the phone talk page's static files)
 tools/                  new_agent.py, gen_compose.py, isolation_test.py, voice_models.py,
-                        security_check.py, injection_test.py
+                        security_check.py, injection_test.py, backup.py, arch_check.py (arm64 builds),
+                        bootstrap_test.py (bootstrap.sh in a Debian arm64 container)
 .githooks/pre-push      optional: secret scan before every push
 scripts/                bootstrap.ps1 (Windows), bootstrap.sh + backup.sh (Pi)
 compose.pi.yml          Pi-only overlay: the USB-mic listener container
@@ -329,7 +377,7 @@ git config core.hooksPath .githooks                # once: the secret scan runs 
 ## Development
 
 ```powershell
-.venv\Scripts\python -m pytest                 # unit tests (no network, no real secrets)
+.venv\Scripts\python -m pytest                 # unit tests, ~10 s (no network: non-loopback connections fail the test)
 .venv\Scripts\python tools\gen_compose.py --check
 .venv\Scripts\python tools\isolation_test.py   # with the stack running
 docker compose logs -f orchestrator
@@ -347,8 +395,18 @@ docker compose logs -f orchestrator
 A backup holds Alfred's database (reminders, shopping list, recipes, preferences, approvals, inbox summaries, usage
 and audit log), copied consistently while Alfred runs, plus `config/owner.yaml` and `config/voice.yaml`, with a
 SHA-256 for every file. **Secrets are left out** unless you add `--include-secrets`: keep your `.env` files in your
-password manager. Restoring checks every checksum first, keeps a copy of the database it replaces, and restarts the
-orchestrator. Images, generated files, tokens and voice models aren't backed up: they're rebuilt.
+password manager. Archives are written owner-only (mode 600 on Linux). `create` keeps the newest 14 archives in
+`--dest` (`--keep N`, 0 = all).
+
+Restoring verifies the whole archive before changing anything: every checksum, the database's integrity and row
+counts, and that it holds only the files a backup can hold (the database, `config/owner.yaml`, `config/voice.yaml`,
+`.env`, `agents/<name>/.env`), so a crafted archive can't write anywhere else. It then keeps a copy of the database
+it replaces (`<archive>.replaced-db.sqlite`), stops the orchestrator, writes the database, and starts it again.
+Existing config and `.env` files are kept unless you add `--overwrite-files`. Images, generated files, tokens and
+voice models aren't backed up: they're rebuilt.
+
+On the Pi, `scripts/backup.sh` (run daily by the systemd timer that bootstrap installs) honours `BACKUP_DIR` and
+`BACKUP_KEEP` (default 14).
 
 ## Move from laptop to Pi
 
@@ -371,7 +429,8 @@ caretaker adds temperature and throttling checks.
    It installs Docker (signed apt repo, capped logs), sets the timezone, turns on unattended security updates,
    installs Tailscale, builds `.venv`, sets the Pi values in `.env` (`PROFILE`, `AUDIO_OUTPUT`, `COMPOSE_FILE`,
    `DOCKER_GID`, `AUDIO_GID`), downloads and checksums the voice models, builds and starts everything, and runs the
-   listener's self-test. Try it first with `DRY_RUN=1 ./scripts/bootstrap.sh` to see every system change it would make.
+   listener's self-test. It also sets `chmod 600` on `.env` and every `agents/*/.env` on each run. Try it first with
+   `DRY_RUN=1 ./scripts/bootstrap.sh` to see every change it would make (a dry run changes nothing, `.env` included).
 6. **Tailscale:** `sudo tailscale up`, then run bootstrap once more: the status page appears at
    `https://<pi-name>.<tailnet>.ts.net/status` for your own devices only. Alfred itself stays bound to 127.0.0.1.
 7. **Restore your data:** copy the backup from the USB stick, then

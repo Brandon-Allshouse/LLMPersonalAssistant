@@ -51,16 +51,18 @@ if (-not (Test-Path .env)) {
     Write-Step 'Creating .env from .env.example'
     $token = & $Py -c "import secrets; print(secrets.token_urlsafe(32))"
     $voiceToken = & $Py -c "import secrets; print(secrets.token_urlsafe(32))"
-    (Get-Content .env.example -Raw) -replace 'STATUS_PAGE_TOKEN=.*', "STATUS_PAGE_TOKEN=$token" `
-        -replace 'VOICE_API_TOKEN=.*', "VOICE_API_TOKEN=$voiceToken" |
-        Set-Content .env -NoNewline -Encoding utf8
+    $text = (Get-Content .env.example -Raw) -replace '(?m)^STATUS_PAGE_TOKEN=.*$', "STATUS_PAGE_TOKEN=$token" `
+        -replace '(?m)^VOICE_API_TOKEN=.*$', "VOICE_API_TOKEN=$voiceToken"
+    # UTF-8 *without* a BOM: Windows PowerShell's "-Encoding utf8" adds one, which .env parsers don't expect.
+    [System.IO.File]::WriteAllText((Join-Path $Root '.env'), $text, (New-Object System.Text.UTF8Encoding $false))
 }
 $envMap = @{}
 foreach ($line in Get-Content .env) {
     if ($line -match '^\s*([A-Z0-9_]+)\s*=\s*(.*)$') { $envMap[$Matches[1]] = $Matches[2] }
 }
 $missing = @()
-foreach ($key in 'DISCORD_BOT_TOKEN', 'OWNER_DISCORD_ID', 'DISCORD_APPLICATION_ID', 'STATUS_PAGE_TOKEN') {
+# The same list bootstrap.sh checks (VOICE_API_TOKEN is optional on the laptop: without it /api/voice stays closed).
+foreach ($key in 'DISCORD_BOT_TOKEN', 'OWNER_DISCORD_ID', 'ANTHROPIC_API_KEY', 'STATUS_PAGE_TOKEN') {
     $v = $envMap[$key]
     if (-not $v -or $v -match '^(replace-with|0+$)') { $missing += $key }
 }

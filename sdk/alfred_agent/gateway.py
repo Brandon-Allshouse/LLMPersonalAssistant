@@ -59,7 +59,12 @@ class GatewayClient:
             The gateway's JSON response (``{"text": ..., "usage": {...}}``).
 
         Raises:
-            GatewayError: On refusal (budget, rate limit, auth) or transport failure.
+            GatewayError: On refusal (budget, rate limit, auth), transport
+                failure, or a reply that is not JSON with a string ``text``.
+
+        Security: the token goes only in the ``Authorization`` header and is
+        never put in an exception message; ``trust_env=False`` keeps the call
+        off the egress proxy.
         """
         body: dict[str, Any] = {"messages": messages}
         if system is not None:
@@ -82,4 +87,12 @@ class GatewayClient:
                 raise GatewayError(f"gateway unreachable: {type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise GatewayError(f"gateway refused call: HTTP {resp.status_code}")
-        return resp.json()
+        # Validate the shape at the boundary so callers can rely on resp["text"]
+        # being a string instead of each one guarding against odd replies.
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise GatewayError("gateway returned invalid JSON") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("text"), str):
+            raise GatewayError("gateway reply has no text")
+        return data

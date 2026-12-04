@@ -12,6 +12,7 @@ restart; only the newest few are kept.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -32,6 +33,7 @@ UNIT_ALIASES = {
     "count": "", "whole": "", "each": "", "piece": "", "pieces": "", "pcs": "", "large": "", "medium": "",
 }
 KEEP_RECIPES = 30
+MAX_QUANTITY = 100_000  # model-supplied quantities above this are nonsense
 
 SCHEMA = [
     """CREATE TABLE IF NOT EXISTS shopping_items (
@@ -119,15 +121,19 @@ class ShoppingList:
         """Add one item, merging with a matching line (same name and unit).
 
         Raises:
-            ValueError: Empty name or negative quantity.
+            ValueError: Empty name, or a quantity that is negative, not finite
+                (NaN/infinity from model output) or absurdly large.
+            TypeError: A quantity that isn't a number.
         """
         display = re.sub(r"\s+", " ", str(name)).strip()[:80]
         if not display:
             raise ValueError("empty item name")
         if quantity is not None:
+            if isinstance(quantity, bool):
+                raise TypeError("quantity must be a number")
             quantity = float(quantity)
-            if quantity < 0:
-                raise ValueError("negative quantity")
+            if not math.isfinite(quantity) or not 0 <= quantity <= MAX_QUANTITY:
+                raise ValueError("quantity out of range")
         unit = norm_unit(unit)[:20]
         section = section if section in SECTIONS else "other"
         key = norm_name(display)

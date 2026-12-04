@@ -149,7 +149,9 @@ def test_gateway_builds_cheap_request_and_records_usage(env) -> None:
     assert kw["max_tokens"] == 1024, "max_tokens is capped to the tier"
     assert kw["thinking"] == {"type": "disabled"}
     assert kw["output_config"] == {"effort": "low"}
-    assert kw["cache_control"] == {"type": "ephemeral"}
+    # Stable system prompt: explicit breakpoint. One-shot prompt: no tail caching (pure write premium).
+    assert kw["system"] == [{"type": "text", "text": "persona", "cache_control": {"type": "ephemeral"}}]
+    assert "cache_control" not in kw
     assert res.text == "Very good." and res.usage.cache_read_tokens == 400
     assert env.tracker.caller_today("alfred")["calls"] == 1
     assert env.db.query("SELECT COUNT(*) AS n FROM audit WHERE kind = 'model_call'")[0]["n"] == 1
@@ -280,7 +282,8 @@ def test_router_calls_agent_then_replies(env) -> None:
     assert "address_as" in reg.dispatched[0][3].owner and "food_preferences" not in reg.dispatched[0][3].owner
     second = backend.calls[1]["messages"]
     assert second[-1]["content"][0]["type"] == "tool_result" and second[-1]["content"][0]["tool_use_id"] == "tu1"
-    assert backend.calls[0]["system"] == "You serve Brandon; call them Master Brandon."
+    assert backend.calls[0]["system"][0]["text"] == "You serve Brandon; call them Master Brandon."
+    assert backend.calls[0]["cache_control"] == {"type": "ephemeral"}, "Alfred's conversation tail is cached"
     assert backend.calls[0]["tools"][0]["name"] == "agent_echo"
 
 
@@ -349,3 +352,22 @@ def test_subscription_backend_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_BACKEND", "subscription")
     with pytest.raises(RuntimeError, match="not supported"):
         Settings.from_env()
+
+
+def test_gateway_endpoint_hides_rejected_request(env, tmp_path: Path) -> None:
+    """An Anthropic 400 (kind "request") is a clean 502 with no upstream text, never a 500."""
+    import anthropic
+    backend = FakeBackend(_api_error(anthropic.BadRequestError, 400, "invalid_request_error"))
+    client = TestClient(build_gateway_app(_registry_with(tmp_path, "small"), _gateway(env, backend)))
+    r = client.post("/v1/complete", json={"messages": [{"role": "user", "content": "hi"}]},
+                    headers={"Authorization": "Bearer gw-demo"})
+    assert r.status_code == 502 and r.json() == {"detail": "model request rejected"}
+
+
+def test_gateway_endpoint_enforces_manifest_budget(env, tmp_path: Path) -> None:
+    reg = _registry_with(tmp_path, "small")
+    reg.agents["demo"].budget_usd_per_day = 0.000001
+    client = TestClient(build_gateway_app(reg, _gateway(env, FakeBackend())))
+    body, hdr = {"messages": [{"role": "user", "content": "hi"}]}, {"Authorization": "Bearer gw-demo"}
+    assert client.post("/v1/complete", json=body, headers=hdr).status_code == 200
+    assert client.post("/v1/complete", json=body, headers=hdr).status_code == 429

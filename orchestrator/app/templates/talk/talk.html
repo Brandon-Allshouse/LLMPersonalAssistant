@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f2125">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Alfred">
+<title>Talk to Alfred</title>
+<link rel="manifest" href="/talk/manifest.webmanifest">
+<link rel="icon" href="/talk/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/talk/talk.css">
+<script src="/talk/app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>Alfred</h1>
+  <label class="toggle"><input type="checkbox" id="handsfree"> Hands-free</label>
+</header>
+<main id="log" aria-live="polite">
+  <p class="hint">Tap the button and speak. Alfred answers aloud, and listens again when he asks you something.
+    With <strong>Hands-free</strong> on, he keeps listening after every answer until you go quiet.</p>
+</main>
+<footer>
+  <p id="state">Tap to talk</p>
+  <button id="talk" type="button" aria-label="Talk to Alfred"><span class="dot"></span></button>
+</footer>
+</body>
+</html>

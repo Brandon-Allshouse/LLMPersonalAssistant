@@ -30,7 +30,9 @@ output_schema: schema.json
 # timezone, location, units, food_preferences, default_servings, rss_feeds, owner_name.
 owner_context: [address_as, timezone]
 # Optional: JSON Schema for the task payload. Alfred's router shows it to the
-# model, so name every field the agent reads and describe it.
+# model, so name every field the agent reads and describe it. The SDK rejects
+# a payload whose fields break it (wrong type, value outside an enum or limit)
+# with needs_clarification; a missing required field is left to the handler.
 # payload_schema:
 #   type: object
 #   required: [text]

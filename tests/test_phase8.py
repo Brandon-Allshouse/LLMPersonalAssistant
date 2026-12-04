@@ -25,7 +25,7 @@ from app.health import REPEAT_S, HealthStore
 from app.reminders import ReminderStore
 from app.router import Alfred
 from app.shopping import ShoppingList
-from app.status import MAX_FAILED_LOGINS, build_status_router, session_value
+from app.status import MAX_FAILED_LOGINS, build_status_router, session_valid
 from dockerproxy.app import build_app as build_proxy
 from dockerproxy.app import summarize
 
@@ -280,7 +280,7 @@ def test_status_login_sets_safe_cookie() -> None:
     assert ok.status_code == 303
     cookie = ok.headers["set-cookie"].lower()
     assert "httponly" in cookie and "samesite=strict" in cookie and STATUS not in ok.headers["set-cookie"]
-    assert session_value(STATUS) in ok.headers["set-cookie"]
+    assert session_valid(STATUS, ok.cookies["alfred_status"]), "a signed, time-stamped session cookie"
     page = c.get("/status")
     assert page.status_code == 200 and "Alfred" in page.text and 'http-equiv="refresh" content="30"' in page.text
 

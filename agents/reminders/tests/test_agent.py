@@ -118,3 +118,40 @@ def test_other_payload_field_names_still_work(agent_mod) -> None:
             "context": {"owner": {"timezone": TZ}, "upstream": {"now": NOW, "timezone": TZ}}}
     r = TestClient(agent_mod.app).post("/task", json=body, headers=AUTH).json()
     assert r["status"] == "ok" and r["result"]["text"] == "Stretch"
+
+
+def _ask_ctx(mod, text: str, upstream: dict) -> dict:
+    body = {"task_id": "t1", "type": "parse", "payload": {"text": text},
+            "context": {"owner": {}, "upstream": upstream}}
+    return TestClient(mod.app).post("/task", json=body, headers=AUTH).json()
+
+
+def test_now_in_utc_is_shown_to_model_in_owner_time(agent_mod, monkeypatch) -> None:
+    """Alfred might send UTC; the model must see the owner's wall clock, and no naive/aware crash."""
+    calls = _fake_model(agent_mod, monkeypatch, {"status": "ok", "text": "Call Mom", "due_local": "2026-12-03T17:00",
+                                                 "repeat": "none", "lead_time_min": 0, "question": "",
+                                                 "confidence": 0.9})
+    r = _ask_ctx(agent_mod, "remind me to call Mom at 5pm", {"now": "2026-12-03T20:20+00:00", "timezone": TZ})
+    assert r["status"] == "ok", r
+    assert "2026-12-03 15:20" in calls[0][0][0]["content"]
+    assert r["result"]["due_at"] == "2026-12-03T17:00-05:00"
+
+
+def test_naive_now_and_unknown_zone_do_not_crash(agent_mod, monkeypatch) -> None:
+    calls = _fake_model(agent_mod, monkeypatch, {"status": "ok", "text": "Call Mom", "due_local": "2026-12-03T17:00",
+                                                 "repeat": "none", "lead_time_min": 0, "question": "",
+                                                 "confidence": 0.9})
+    r = _ask_ctx(agent_mod, "remind me to call Mom at 5pm", {"now": "2026-12-03T15:20", "timezone": TZ})
+    assert r["status"] == "ok" and r["result"]["due_at"] == "2026-12-03T17:00-05:00"
+    r = _ask_ctx(agent_mod, "remind me to call Mom at 5pm", {"now": "2026-12-03T15:20", "timezone": "Mars/Base"})
+    assert r["status"] == "ok" and r["result"]["due_at"].endswith("+00:00") and len(calls) == 2
+
+
+def test_fast_path_hours_across_dst_is_elapsed_time(agent_mod) -> None:
+    """1:30 EDT + 1 hour on the fall-back night is 1:30 EST (60 real minutes later), not 2:30."""
+    parse = importlib.import_module("app.parse")
+    now = dt.datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo(TZ))  # fold=0: EDT, -04:00
+    due = dt.datetime.fromisoformat(parse.fast_parse("stretch in 1 hour", now)["due_at"])
+    assert (due - now).total_seconds() == 3600 and due.utcoffset() == dt.timedelta(hours=-5)
+    day = dt.datetime.fromisoformat(parse.fast_parse("stretch in 1 day", now)["due_at"])
+    assert day.hour == 1 and day.minute == 30, "days keep the wall-clock time"
